@@ -126,7 +126,6 @@ export function ringAngleFromPointer(raycaster, center, worldAxis, fallbackCamer
     return { angle, point, mode: 'plane' };
   }
 
-  // Grazing rays produce steep plane-intersection jumps near denom = 0; drop unless a camera tangent fallback is requested.
   if (!fallbackCamera?.matrixWorld) return null;
 
   _camBack.setFromMatrixColumn(fallbackCamera.matrixWorld, 2).normalize();

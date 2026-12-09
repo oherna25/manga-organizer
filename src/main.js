@@ -3,6 +3,33 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import seed from './collection.json';
 import seedCovers from './covers.json';
 import { fetchAniList, parseMalExport, mergeImport } from './list-import.js';
+import {
+  IDENTITY_Q,
+  TURNS,
+  FLAT_Q,
+  COVER_OUT_Q,
+  tupleFromQuat,
+  quatFromTuple,
+  migratePose,
+  coercePose,
+  poseFromEuler,
+  poseToEuler,
+  rotateWorldAxis,
+  quarterTurn,
+  quatEqual,
+  isCardinal,
+  snapPoseDetent,
+  extent,
+  spineBadgeRoll,
+} from './pose.js';
+import { makeFigureOBB, makeOBB, obbFrontLimitZ, obbIntersects } from './obb.js';
+import { createShelfPhysics } from './shelf-physics.js';
+import {
+  createRotateGizmo,
+  hitTestScreen,
+  ringAngleFromPointer,
+  trackballDelta,
+} from './rotate-gizmo.js';
 
 // ---------------------------------------------------------------------------
 // Collection state (persisted in localStorage, seeded from the spreadsheet)
@@ -38,11 +65,6 @@ function load() {
   return normalize(seed);
 }
 
-// Free float positions: where each book was put by hand, as { shelf, x, y, z, o } per
-// "seriesId:volume", measured from the left end of its surface (see surface()). A negative
-// shelf is the top of a bookcase. `o` is one of the 24 orientations in ORIENT. `cases` is the
-// number of bookcases to show even when some are empty. Treated as immutable so undo can keep
-// old copies.
 const FREE_KEY = 'manga-shelf-free-v1';
 
 function loadFree() {
@@ -52,9 +74,7 @@ function loadFree() {
       const books = {};
       for (const [key, p] of Object.entries(saved.books)) {
         if (p && [p.shelf, p.x, p.y, p.z].every(Number.isFinite)) {
-          // Older saves only knew upright and flat. Orientation 3 is flat (see ORIENT).
-          const o = Number.isInteger(p.o) && p.o >= 0 && p.o < 24 ? p.o : p.flat ? 3 : 0;
-          books[key] = { shelf: Math.floor(p.shelf), x: p.x, y: p.y, z: p.z, o };
+          books[key] = { shelf: Math.floor(p.shelf), x: p.x, y: p.y, z: p.z, q: migratePose(p) };
         }
       }
       return { cases: Math.max(1, Math.floor(Number(saved.cases)) || 1), books };
@@ -212,7 +232,7 @@ function deriveCase() {
   BOOK_Z = zRange(BOOK_D)[1];
   BACK_Z = BOOK_Z - BOOK_D - 0.04;
   TWO_DEEP = BACK_Z >= zRange(BOOK_D)[0] - 1e-9;
-  INSPECT_Z = CASE_D / 2 + 1.2;
+  INSPECT_Z = CASE_D / 2 + 1.35;
 }
 deriveCase();
 
@@ -302,7 +322,7 @@ function figureZ(f) {
 // A figure as an obstacle for the books around it.
 function figureBody(f) {
   const { w, h } = FIGURE_SIZES[f.size];
-  return { key: `fig:${f.id}`, fig: true, shelf: f.shelf, x: f.x, y: h / 2, z: figureZ(f), w, h, d: w, o: 0 };
+  return { key: `fig:${f.id}`, fig: true, shelf: f.shelf, x: f.x, y: h / 2, z: figureZ(f), w, h, d: w };
 }
 
 // The stretches of a shelf that figures stand in front of, for the packed layouts. `deep` marks
@@ -316,38 +336,6 @@ function figureSpans(shelf) {
     });
 }
 const inSpan = (spans, x0, x1) => spans.find((span) => x0 < span.x1 - 1e-6 && x1 > span.x0 + 1e-6);
-
-// The 24 ways a book can sit square to the shelf. 0 is upright with the spine out, and each of
-// the others is reached from it by quarter turns. Saved positions store these numbers, so the
-// order they are generated in must not change: 1, 2 and 3 are one quarter turn of an upright
-// book about the shelf's x, y and z axes, which makes 3 the flat, spine-out book of a stack.
-const ORIENT = []; // { quat, perm, roll }
-const TURNS = []; // TURNS[o][axis] -> the orientation after a quarter turn about shelf axis 0, 1 or 2
-{
-  const axes = [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)];
-  const quarter = axes.map((axis) => new THREE.Quaternion().setFromAxisAngle(axis, Math.PI / 2));
-  const seen = new Map();
-  const add = (quat) => {
-    const turned = axes.map((axis) => axis.clone().applyQuaternion(quat).round());
-    const id = turned.map((v) => v.toArray().join()).join('|');
-    if (!seen.has(id)) {
-      seen.set(id, ORIENT.length);
-      ORIENT.push({
-        quat,
-        // perm[j]: which side of the book (0 thickness, 1 height, 2 depth) lies along shelf axis j
-        perm: [0, 1, 2].map((j) => turned.findIndex((v) => Math.abs(v.getComponent(j)) === 1)),
-        // How far the spine is rolled when it faces the room, to keep the volume number upright.
-        roll: turned[2].z === 1 ? Math.atan2(-turned[1].x, turned[1].y) : 0,
-      });
-    }
-    return seen.get(id);
-  };
-  add(new THREE.Quaternion());
-  for (let o = 0; o < ORIENT.length; o++) {
-    TURNS.push(quarter.map((turn) => add(turn.clone().multiply(ORIENT[o].quat).normalize())));
-  }
-}
-const FLAT = TURNS[0][2];
 
 function hash(text) {
   let h = 2166136261;
@@ -403,7 +391,7 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
         continue;
       }
       const book = queue[i++];
-      placed.push({ ...book, shelf, x: x + thickness / 2, y: floor + height / 2, z, o: 0, pullable });
+      placed.push({ ...book, shelf, x: x + thickness / 2, y: floor + height / 2, z, q: IDENTITY_Q, pullable });
       x += thickness;
     }
     out.push(...placed);
@@ -422,7 +410,7 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
       let y = floor + Math.max(...below.map((book) => book.look.height));
       while (i < queue.length && y + queue[i].look.thickness <= clear) {
         const book = queue[i++];
-        out.push({ ...book, shelf, x, y: y + book.look.thickness / 2, z, o: FLAT, pullable: true });
+        out.push({ ...book, shelf, x, y: y + book.look.thickness / 2, z, q: FLAT_Q, pullable: true });
         y += book.look.thickness;
       }
     }
@@ -442,388 +430,47 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
   return i;
 }
 
-// Free float layout: every book sits where it was dropped. A book rests on the shelf board or on
-// whatever is under it, and never passes through another book.
-const SNAP = 0.1; // how far a dropped book slides sideways to slot in next to its neighbours
-const TOUCH = 0.12; // books this close lean on each other
-const MAGNET = 0.3; // a book let go this close to a wall or a neighbour is set down against it
-const TIP = 2.5; // a book taller than this many times its base is too thin to stand alone
-// Which way a body is thin enough to fall over: along the shelf ('x'), front to back ('z'), or not.
-const tipAxis = (body) =>
-  !body.fig && body.h > TIP * Math.min(body.w, body.d) ? (body.w <= body.d ? 'x' : 'z') : null;
+const SNAP = 0.1;
+const TOUCH = 0.12;
+const MAGNET = 0.3;
+const TIP = 2.5;
+const DEPTH_STEP = 0.05;
+const DEPTH_KEY_STEP = 0.15;
 const seriesIdOf = (key) => key.slice(0, key.lastIndexOf(':'));
-// The room a book takes in orientation `o`: w along the shelf, h off it, d front to back.
-function extent(look, o) {
-  const size = [look.thickness, look.height, BOOK_D];
-  const { perm } = ORIENT[o];
-  return { w: size[perm[0]], h: size[perm[1]], d: size[perm[2]] };
-}
 let lookById = new Map(); // series id -> look, refreshed on every sync
 
-function bodiesIn(books, shelf, skip) {
-  const out = [];
-  for (const key in books) {
-    const p = books[key];
-    if (p.shelf !== shelf || key === skip) continue;
-    const look = lookById.get(seriesIdOf(key));
-    if (look) out.push({ key, ...p, ...extent(look, p.o) });
-  }
-  for (const f of figures) if (f.shelf === shelf) out.push(figureBody(f));
-  return out;
-}
+const physics = createShelfPhysics({
+  surface,
+  zRange,
+  getCaseDepth: () => CASE_D,
+  getBookDepth: () => BOOK_D,
+  getLook: (id) => lookById.get(id),
+  getFigures: () => figures,
+  figureBody,
+  seriesIdOf,
+  clamp,
+  SNAP,
+  MAGNET,
+  TOUCH,
+  TIP,
+  DEPTH_STEP,
+});
 
-// How far forward the centre of a book `d` deep may be at x: it stays behind every figure there.
-function frontLimit(bodies, x, w, d) {
-  let limit = Infinity;
-  for (const body of bodies) {
-    if (body.fig && Math.abs(body.x - x) < (body.w + w) / 2 - 1e-4) limit = Math.min(limit, body.z - body.d / 2 - d / 2);
-  }
-  return limit;
-}
-
-const overlaps = (body, x, z, w, d) =>
-  Math.abs(body.x - x) < (body.w + w) / 2 - 1e-4 && Math.abs(body.z - z) < (body.d + d) / 2 - 1e-4;
-
-function restOn(bodies, x, z, w, d) {
-  let top = 0;
-  for (const body of bodies) if (overlaps(body, x, z, w, d)) top = Math.max(top, body.y + body.h / 2);
-  return top;
-}
-
-// Where a book comes to rest if it is let go at x, z on a shelf holding `bodies`.
-// Returns null when it does not fit under the board above. With `magnet`, a book that could not
-// stand alone is set down against a wall or neighbour that is within reach.
-function dropSpot(shelf, bodies, look, x, z, o, magnet = false) {
-  const { w, h, d } = extent(look, o);
-  const [back, front] = zRange(d);
-  const surf = surface(shelf);
-  if (w > surf.width || back > front + 1e-9) return null; // too long or too deep for this bookcase
-  const fit = (value) => clamp(value, w / 2, surf.width - w / 2);
-  const thin = magnet ? tipAxis({ w, h, d }) : null;
-  x = fit(x);
-  const limit = Math.min(front, frontLimit(bodies, x, w, d));
-  if (limit < back - 1e-9) return null; // a figure stands here with no room behind it
-  z = clamp(z, back, Math.max(back, limit));
-  if (thin === 'z' && z - back <= MAGNET) z = back; // lean it on the back panel
-  let floor = restOn(bodies, x, z, w, d);
-  if (floor > 0) {
-    // It landed on something. If there is a lower spot right beside it, slide into that instead.
-    const raw = x;
-    for (const body of bodies) {
-      if (!overlaps(body, raw, z, w, d)) continue;
-      for (const beside of [body.x - (body.w + w) / 2, body.x + (body.w + w) / 2]) {
-        if (beside !== fit(beside) || Math.abs(beside - raw) > SNAP) continue;
-        const level = restOn(bodies, beside, z, w, d);
-        if (level < floor - 1e-6) {
-          floor = level;
-          x = beside;
-        }
-      }
-    }
-  }
-  if (thin === 'x') {
-    let best = null;
-    const offer = (beside) => {
-      const reach = Math.abs(beside - x);
-      if (beside !== fit(beside) || reach > MAGNET || (best && reach >= best.reach)) return;
-      if (restOn(bodies, beside, z, w, d) <= floor + 1e-6) best = { beside, reach };
-    };
-    if (surf.walls) {
-      offer(w / 2);
-      offer(surf.width - w / 2);
-    }
-    for (const body of bodies) {
-      const level = Math.abs(body.z - z) < (body.d + d) / 2 - 1e-4 &&
-        body.y + body.h / 2 > floor + 1e-6 && body.y - body.h / 2 < floor + h;
-      if (!level) continue;
-      offer(body.x - (body.w + w) / 2);
-      offer(body.x + (body.w + w) / 2);
-    }
-    if (best) {
-      x = best.beside;
-      floor = restOn(bodies, x, z, w, d);
-    }
-  }
-  if (floor + h > surf.clear + 1e-6) return null;
-  if (z > frontLimit(bodies, x, w, d) + 1e-6) return null; // it slid in front of a figure
-  return { x, y: floor + h / 2, z, o };
-}
-
-const collide = (a, b) => overlaps(a, b.x, b.z, b.w, b.d) && Math.abs(a.y - b.y) < (a.h + b.h) / 2 - 1e-4;
-
-// Stand a book on the floor of a surface at x, z and shove its neighbours aside to make room, the
-// way books on a real shelf move along. Left neighbours go left and right ones go right, each
-// pushing the next, and the surface's ends stop them. A row packed to one side still has its slack
-// at the other end, so when one side runs out of room the book slides towards the side that has
-// some. Returns a spot with `pushed: { key: { x } }`, or null when the pushes do not fit.
-function wedge(shelf, bodies, look, x, z, o) {
-  const { w, h, d } = extent(look, o);
-  const surf = surface(shelf);
-  const [back, front] = zRange(d);
-  if (w > surf.width || back > front + 1e-9 || h > surf.clear + 1e-6) return null;
-  x = clamp(x, w / 2, surf.width - w / 2);
-  const limit = Math.min(front, frontLimit(bodies, x, w, d));
-  if (limit < back - 1e-9) return null;
-  z = clamp(z, back, Math.max(back, limit));
-  const movable = bodies.filter((body) => !body.fig);
-  const sides = [
-    { dir: -1, list: movable.filter((body) => body.x < x).sort((a, b) => b.x - a.x) },
-    { dir: 1, list: movable.filter((body) => body.x >= x).sort((a, b) => a.x - b.x) },
-  ];
-  // Push one side's books away from the standing book, nearest first. `short` is how far the last
-  // ones would have to go past the end of the surface.
-  const push = (side, standing) => {
-    const placed = [standing];
-    const moved = new Map();
-    let short = 0;
-    for (const body of side.list) {
-      let nx = body.x;
-      for (const other of placed) {
-        if (Math.abs(other.z - body.z) >= (other.d + body.d) / 2 - 1e-4) continue;
-        if (Math.abs(other.y - body.y) >= (other.h + body.h) / 2 - 1e-4) continue;
-        const gap = -side.dir * (other.x - nx) - (other.w + body.w) / 2; // room left between the two
-        if (gap < 0) nx -= side.dir * gap;
-      }
-      const overshoot = side.dir < 0 ? body.w / 2 - nx : nx + body.w / 2 - surf.width;
-      short = Math.max(short, overshoot);
-      if (nx !== body.x) moved.set(body.key, nx);
-      placed.push({ ...body, x: nx });
-    }
-    return { moved, short: short > 1e-9 ? short : 0 };
-  };
-  let xs = x;
-  let slide = 0; // which way the book has been moved to find room
-  for (let tries = 0; tries < 8; tries++) {
-    if (xs < w / 2 - 1e-9 || xs > surf.width - w / 2 + 1e-9) return null;
-    const standing = { x: xs, y: h / 2, z, w, h, d };
-    const [left, right] = sides.map((side) => push(side, standing));
-    if (!left.short && !right.short) {
-      const moved = new Map([...left.moved, ...right.moved]);
-      const now = bodies.map((body) => (moved.has(body.key) ? { ...body, x: moved.get(body.key) } : body));
-      const clear =
-        now.every((body) => !collide(body, standing)) &&
-        now.every((body, i) => !moved.has(body.key) || now.every((other, j) => i === j || !collide(body, other)));
-      if (!clear) return null;
-      return { x: xs, y: h / 2, z, o, pushed: Object.fromEntries([...moved].map(([key, px]) => [key, { x: px }])) };
-    }
-    if (left.short && right.short) return null;
-    const dir = left.short ? 1 : -1;
-    if (slide && slide !== dir) return null; // room on one side cost room on the other
-    slide = dir;
-    xs += dir * (left.short || right.short);
-  }
-  return null;
-}
-
-// Where a dragged book comes to rest. A book that dropSpot refuses, or that would perch on top of
-// other books, is wedged in between its neighbours if they can be pushed apart, and otherwise laid
-// flat across the tops of the row. Flat books are only stacked, never wedged.
-function placeSpot(shelf, bodies, look, x, z, o) {
-  const spot = dropSpot(shelf, bodies, look, x, z, o, true);
-  const { w, h } = extent(look, o);
-  if (spot && spot.y - h / 2 < 1e-6) return spot;
-  const wedged = h > w && wedge(shelf, bodies, look, x, z, o);
-  if (wedged) return wedged;
-  const flat = o !== FLAT && dropSpot(shelf, bodies, look, x, z, FLAT, true);
-  // Only show a flat book where it would stay: one with its centre past the row's end slides off.
-  if (flat && !overhung([...bodies, { key: 'held', ...flat, ...extent(look, FLAT) }]).some((f) => f.body.key === 'held')) return flat;
-  return spot;
-}
-
-// Let every book on a shelf fall until it rests on something. Edits `books` in place.
-function settle(books, shelf) {
-  const bodies = bodiesIn(books, shelf).sort((a, b) => a.y - a.h / 2 - (b.y - b.h / 2));
-  const done = [];
-  for (const body of bodies) {
-    if (body.fig) {
-      done.push(body); // figures stay on the board
-      continue;
-    }
-    const y = restOn(done, body.x, body.z, body.w, body.d) + body.h / 2;
-    if (Math.abs(y - body.y) > 1e-6) books[body.key] = { shelf, x: body.x, y, z: body.z, o: body.o };
-    done.push({ ...body, y });
-  }
-}
-
-// Upright books that nothing holds up. A thin book stands if it leans on a side panel, on
-// something beside it that reaches at least 30% of its height, or if enough thin books stand
-// together to be as wide as 30% of their height. A book facing out stands if it leans on the
-// back panel or on something behind or in front of it. Returns each book with where it would
-// land, most likely direction first.
-function unstable(bodies, surf) {
-  const span = (a, b) => Math.min(a.y + a.h / 2, b.y + b.h / 2) - Math.max(a.y - a.h / 2, b.y - b.h / 2);
-  const besideX = (a, b) =>
-    Math.abs(a.x - b.x) - (a.w + b.w) / 2 <= TOUCH && Math.abs(a.z - b.z) < (a.d + b.d) / 2 - 1e-4;
-  const besideZ = (a, b) =>
-    Math.abs(a.z - b.z) - (a.d + b.d) / 2 <= TOUCH && Math.abs(a.x - b.x) < (a.w + b.w) / 2 - 1e-4;
-  const quarter = (o, axis, times) => {
-    for (let n = 0; n < times; n++) o = TURNS[o][axis];
-    return o;
-  };
-  // A quarter turn about z takes the top of a book to the left, so three of them take it right.
-  const fallX = (m, dir) => ({ x: m.x + dir * (m.w / 2 + m.h / 2), z: m.z, o: quarter(m.o, 2, dir > 0 ? 3 : 1) });
-  // A quarter turn about x takes the top towards the room, so three of them take it to the back.
-  const fallZ = (m, dir) => ({ x: m.x, z: m.z + dir * (m.d / 2 + m.h / 2), o: quarter(m.o, 0, dir > 0 ? 1 : 3) });
-  const out = [];
-
-  const thin = bodies.filter((body) => tipAxis(body) === 'x');
-  const group = new Map(thin.map((body) => [body, body]));
-  const root = (body) => {
-    while (group.get(body) !== body) body = group.get(body);
-    return body;
-  };
-  for (let i = 0; i < thin.length; i++) {
-    for (let j = i + 1; j < thin.length; j++) {
-      const [a, b] = [thin[i], thin[j]];
-      if (besideX(a, b) && span(a, b) >= 0.3 * Math.min(a.h, b.h)) group.set(root(a), root(b));
-    }
-  }
-  const groups = new Map();
-  for (const body of thin) {
-    const key = root(body);
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(body);
-  }
-  for (const members of groups.values()) {
-    const propped = members.some(
-      (m) =>
-        (surf.walls && (m.x - m.w / 2 <= TOUCH || m.x + m.w / 2 >= surf.width - TOUCH)) ||
-        bodies.some((b) => tipAxis(b) !== 'x' && besideX(m, b) && span(m, b) >= 0.3 * m.h),
-    );
-    const tall = Math.max(...members.map((m) => m.h));
-    if (propped || members.reduce((sum, m) => sum + m.w, 0) >= 0.3 * tall) continue;
-    const right = Math.max(...members.map((m) => m.x + m.w / 2));
-    const left = Math.min(...members.map((m) => m.x - m.w / 2));
-    const dir = right + tall <= surf.width || left - tall < 0 ? 1 : -1; // towards the side with room
-    members.sort((a, b) => dir * (b.x - a.x)); // the one at the falling end goes first
-    for (const m of members) out.push({ body: m, options: [fallX(m, dir), fallX(m, -dir)] });
-  }
-
-  const backPanel = -CASE_D / 2 + 0.05;
-  for (const m of bodies) {
-    if (tipAxis(m) !== 'z') continue;
-    const propped = m.z - m.d / 2 <= backPanel + TOUCH ||
-      bodies.some((b) => b !== m && besideZ(m, b) && span(m, b) >= 0.3 * m.h);
-    if (!propped) out.push({ body: m, options: [fallZ(m, -1), fallZ(m, 1)] });
-  }
-  return out;
-}
-
-// Books that rest on other bodies with their centre past the edge of what holds them up. They
-// slide off towards the open side. What holds a book up is the span of everything under it, so a
-// book bridging a hairline gap between two supports stays. Each comes with the spot just past the
-// edge it overhangs, the axis it overhangs most first.
-function overhung(bodies) {
-  const out = [];
-  for (const m of bodies) {
-    const bottom = m.y - m.h / 2;
-    if (m.fig || bottom < 1e-4) continue; // on the floor of its surface
-    const under = bodies.filter(
-      (b) => b !== m && Math.abs(b.y + b.h / 2 - bottom) < 1e-4 && overlaps(b, m.x, m.z, m.w, m.d),
-    );
-    if (!under.length) continue;
-    const reach = (axis, size) => [
-      Math.min(...under.map((b) => b[axis] - b[size] / 2)),
-      Math.max(...under.map((b) => b[axis] + b[size] / 2)),
-    ];
-    const [x0, x1] = reach('x', 'w');
-    const [z0, z1] = reach('z', 'd');
-    const past = (c, lo, hi) => (c < lo - 1e-6 ? c - lo : c > hi + 1e-6 ? c - hi : 0); // negative: past the low edge
-    const dx = past(m.x, x0, x1);
-    const dz = past(m.z, z0, z1);
-    const options = [];
-    if (dx) options.push({ by: Math.abs(dx), x: dx < 0 ? x0 - m.w / 2 : x1 + m.w / 2, z: m.z, o: m.o });
-    if (dz) options.push({ by: Math.abs(dz), x: m.x, z: dz < 0 ? z0 - m.d / 2 : z1 + m.d / 2, o: m.o });
-    if (options.length) out.push({ body: m, options: options.sort((a, b) => b.by - a.by), slide: true });
-  }
-  return out;
-}
-
-// Where a tipping book ends up when it cannot fall flat: against the nearest thing it would hit
-// on the way down, nearest first. Each is { x, z } for the book still upright.
-function leanSpots(m, others, surf, within = m.h) {
-  if (tipAxis(m) === 'z') return [{ x: m.x, z: zRange(m.d)[0], reach: 0 }]; // back against the panel
-  const spots = surf.walls
-    ? [
-        { x: m.w / 2, reach: m.x - m.w / 2 },
-        { x: surf.width - m.w / 2, reach: surf.width - m.x - m.w / 2 },
-      ]
-    : [];
-  for (const b of others) {
-    const tall = Math.min(m.y + m.h / 2, b.y + b.h / 2) - Math.max(m.y - m.h / 2, b.y - b.h / 2) >= 0.3 * m.h;
-    if (!tall || Math.abs(b.z - m.z) >= (b.d + m.d) / 2 - 1e-4) continue;
-    const side = Math.sign(b.x - m.x) || 1;
-    spots.push({ x: b.x - side * (b.w + m.w) / 2, reach: Math.abs(b.x - m.x) - (b.w + m.w) / 2 });
-  }
-  return spots
-    .filter((spot) => spot.reach >= -1e-4 && spot.reach <= within)
-    .sort((a, b) => a.reach - b.reach)
-    .map((spot) => ({ x: spot.x, z: m.z }));
-}
-
-// Settle a shelf, tip over whatever cannot stand, and repeat until nothing moves. A book with
-// something in the way of its fall comes to rest leaning on that instead, and one with no room
-// to do either stays where it is.
-function stabilize(books, shelf) {
-  const surf = surface(shelf);
-  const stuck = new Set();
-  for (let pass = 0; pass < 40; pass++) {
-    settle(books, shelf);
-    const bodies = bodiesIn(books, shelf);
-    const tipping = unstable(bodies, surf);
-    const tipped = new Set(tipping.map((faller) => faller.body.key));
-    const sliding = overhung(bodies).filter((faller) => !tipped.has(faller.body.key));
-    const fallers = [...tipping, ...sliding].filter((faller) => !stuck.has(faller.body.key));
-    if (!fallers.length) return;
-    for (const { body, options, slide } of fallers) {
-      const others = bodiesIn(books, shelf, body.key);
-      const look = lookById.get(seriesIdOf(body.key));
-      const bottom = body.y - body.h / 2;
-      let landed = null;
-      for (const option of options) {
-        const spot = dropSpot(shelf, others, look, option.x, option.z, option.o);
-        if (!spot) continue;
-        const low = spot.y - extent(look, option.o).h / 2;
-        // A tipping book may come down on books that fell before it, but not on top of something
-        // tall. A sliding one has to end up lower than it was, or it stays put.
-        if (slide ? low < bottom - 1e-6 : low <= bottom + 0.4 * body.h) {
-          landed = spot;
-          break;
-        }
-      }
-      if (!landed && !slide) {
-        for (const lean of leanSpots(body, others, surf)) {
-          const spot = dropSpot(shelf, others, look, lean.x, lean.z, body.o);
-          const moved = spot && Math.hypot(spot.x - body.x, spot.z - body.z) > 1e-6;
-          if (moved && Math.abs(spot.x - lean.x) < 1e-6 && spot.y <= body.y + 1e-6) {
-            landed = spot;
-            break;
-          }
-        }
-      }
-      if (landed) books[body.key] = { shelf, ...landed };
-      else stuck.add(body.key);
-    }
-  }
-  settle(books, shelf);
-}
-
-// Start free float from one of the packed layouts.
 function seedFree(mode) {
   const books = {};
   const packed = computeLayout(series, mode);
-  for (const { key, shelf, x, y, z, o } of packed.slots) books[key] = { shelf, x, y, z, o };
+  for (const { key, shelf, x, y, z, q } of packed.slots) books[key] = { shelf, x, y, z, q };
   // Risers are not part of free float, so books that stood on one drop to the board.
-  if (packed.risers.length) for (let shelf = 0; shelf < packed.cases * SHELVES; shelf++) settle(books, shelf);
+  if (packed.risers.length) for (let shelf = 0; shelf < packed.cases * SHELVES; shelf++) physics.settle(books, shelf);
   return { cases: 1, books };
 }
 
-// The first gap in the front row that is wide enough, on the first shelf that has one.
 function firstGap(books, width, height, from = 0) {
   for (let shelf = from; ; shelf++) {
     const surf = surface(shelf);
-    if (height > surf.clear) continue; // too short for this book; one row always is tall enough
-    const row = bodiesIn(books, shelf)
+    if (height > surf.clear) continue;
+    const row = physics
+      .bodiesIn(books, shelf)
       .filter((body) => body.fig || Math.abs(body.z - BOOK_Z) < (body.d + BOOK_D) / 2 - 1e-4)
       .sort((a, b) => a.x - a.w / 2 - (b.x - b.w / 2));
     let x = 0;
@@ -835,35 +482,28 @@ function firstGap(books, width, height, from = 0) {
   }
 }
 
-// Keep every book behind the figures on its shelf. A book in front of one, or in its way, is
-// pushed straight back; if there is no room behind, it is taken off the shelf and the caller
-// finds it a new spot. Returns the books (the same object when nothing changed) and the shelves
-// that changed.
 function enforceFigures(books) {
   let out = books;
   const touched = new Set();
   for (const f of figures) {
-    const figure = figureBody(f);
-    for (const body of bodiesIn(out, f.shelf)) {
-      if (body.fig || Math.abs(body.x - figure.x) >= (body.w + figure.w) / 2 - 1e-4) continue;
-      const z = figure.z - figure.d / 2 - body.d / 2;
-      if (body.z <= z + 1e-6) continue;
+    const figOBB = makeFigureOBB(figureBody(f));
+    for (const body of physics.bodiesIn(out, f.shelf)) {
+      if (body.fig) continue;
+      const limit = obbFrontLimitZ(body, figOBB);
+      if (body.z <= limit + 1e-6) continue;
       if (out === books) out = { ...books };
       touched.add(f.shelf);
-      const blocked = z < zRange(body.d)[0] - 1e-9 ||
-        bodiesIn(out, f.shelf, body.key).some(
-          (other) => overlaps(other, body.x, z, body.w, body.d) && Math.abs(other.y - body.y) < (other.h + body.h) / 2 - 1e-4,
-        );
+      const shifted = { ...body, z: limit };
+      const blocked =
+        limit < zRange(body.d)[0] - 1e-9 ||
+        physics.bodiesIn(out, f.shelf, body.key).some((other) => obbIntersects(shifted, other));
       if (blocked) delete out[body.key];
-      else out[body.key] = { shelf: f.shelf, x: body.x, y: body.y, z, o: body.o };
+      else out[body.key] = { shelf: f.shelf, x: body.x, y: body.y, z: limit, q: body.q };
     }
   }
   return { books: out, touched };
 }
 
-// Bring the saved positions in line with the collection: forget books that are gone, let whatever
-// stood on them fall, and find a spot for books that have none. Returns the new free state, or
-// the current one when nothing changed.
 function reconcileFree(seedMode) {
   const wanted = [];
   for (const s of series) for (let vol = 1; vol <= s.count; vol++) wanted.push({ s, vol, key: `${s.id}:${vol}` });
@@ -885,46 +525,48 @@ function reconcileFree(seedMode) {
   const touched = new Set([...emptied, ...enforced.touched]);
   for (const { s, vol, key } of missing) {
     const look = lookById.get(s.id);
-    const { w, h } = extent(look, 0);
-    // Next to the previous volume when there is room on the board there, else the first gap.
+    const { w, h } = extent(look, IDENTITY_Q, BOOK_D);
     const prev = books[`${s.id}:${vol - 1}`];
     let place = null;
-    if (prev && prev.o === 0 && !surface(prev.shelf).top) { // new volumes never go on a bookcase top
+    if (prev && quatEqual(prev.q, IDENTITY_Q) && !surface(prev.shelf).top) {
       const x = prev.x + look.thickness / 2 + w / 2;
-      const spot = x + w / 2 <= surface(prev.shelf).width && dropSpot(prev.shelf, bodiesIn(books, prev.shelf), look, x, prev.z, 0);
+      const spot =
+        x + w / 2 <= surface(prev.shelf).width &&
+        physics.dropSpot(prev.shelf, physics.bodiesIn(books, prev.shelf), look, x, prev.z, IDENTITY_Q);
       if (spot && Math.abs(spot.x - x) < 1e-6 && Math.abs(spot.y - h / 2) < 1e-6) place = { shelf: prev.shelf, ...spot };
     }
     if (!place) {
       const gap = firstGap(books, w, h);
-      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, o: 0 };
+      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, q: IDENTITY_Q };
     }
     books[key] = place;
     touched.add(place.shelf);
   }
-  for (const shelf of touched) stabilize(books, shelf);
+  for (const shelf of touched) physics.stabilize(books, shelf);
   return { cases: base.cases, books };
 }
 
-// After the bookcase changes size, keep every hand-placed book that still fits where it was.
-// Books that no longer fit are left out, and the next reconcile finds them a new spot.
 function refitFree(oldShelves) {
-  const bottom = ([key, p]) => p.y - extent(lookById.get(seriesIdOf(key)), p.o).h / 2;
+  const bottom = ([key, p]) => p.y - extent(lookById.get(seriesIdOf(key)), p.q, BOOK_D).h / 2;
   const entries = Object.entries(free.books).filter(([key]) => lookById.has(seriesIdOf(key)));
   entries.sort((a, b) => a[1].shelf - b[1].shelf || bottom(a) - bottom(b));
   const books = {};
-  const byShelf = new Map(); // new shelf -> bodies placed so far
+  const byShelf = new Map();
   for (const [key, p] of entries) {
     const shelf = remapShelf(p.shelf, oldShelves);
-    if (shelf === null) continue; // that shelf is gone
-    if (!byShelf.has(shelf)) byShelf.set(shelf, figures.filter((f) => f.shelf === shelf).map(figureBody));
+    if (shelf === null) continue;
+    if (!byShelf.has(shelf)) {
+      byShelf.set(shelf, figures.filter((f) => f.shelf === shelf).map((f) => makeFigureOBB(figureBody(f))));
+    }
     const look = lookById.get(seriesIdOf(key));
-    const spot = dropSpot(shelf, byShelf.get(shelf), look, p.x, p.z, p.o);
-    // Keep it only if it sits where it did, not shoved aside or perched on something new.
+    const spot = physics.dropSpot(shelf, byShelf.get(shelf), look, p.x, p.z, p.q);
     if (!spot || Math.abs(spot.x - p.x) > 1e-6 || Math.abs(spot.z - p.z) > 1e-6 || spot.y > p.y + 1e-6) continue;
     books[key] = { shelf, ...spot };
-    byShelf.get(shelf).push({ key, ...books[key], ...extent(look, p.o) });
+    byShelf
+      .get(shelf)
+      .push(makeOBB(key, shelf, spot.x, spot.y, spot.z, spot.q, [look.thickness / 2, look.height / 2, BOOK_D / 2]));
   }
-  for (const shelf of byShelf.keys()) stabilize(books, shelf); // a book may have lost what held it up
+  for (const shelf of byShelf.keys()) physics.stabilize(books, shelf);
   return { cases: free.cases, books };
 }
 
@@ -938,7 +580,7 @@ function findFigureSpot(list, sizeKey) {
   for (let shelf = last; shelf < end; shelf++) order.push(shelf);
   for (let shelf = 0; shelf < last; shelf++) order.push(shelf);
   const crowded = (shelf, x) =>
-    layout.slots.some((slot) => slot.shelf === shelf && Math.abs(slot.x - x) < (extent(slot.look, slot.o).w + w) / 2);
+    layout.slots.some((slot) => slot.shelf === shelf && Math.abs(slot.x - x) < (extent(slot.look, slot.q, BOOK_D).w + w) / 2);
   for (const needEmpty of [true, false]) {
     for (const shelf of order) {
       for (let x = w / 2; x <= surface(shelf).width - w / 2 + 1e-9; x += 0.1) {
@@ -988,7 +630,7 @@ function layoutFor(list, mode) {
         const key = `${s.id}:${vol}`;
         const p = free.books[key];
         if (!p) continue;
-        const slot = { key, series: s, vol, look, ...p, ...extent(look, p.o), pullable: true };
+        const slot = { key, series: s, vol, look, ...p, ...extent(look, p.q, BOOK_D), pullable: true };
         slots.push(slot);
         const surf = surface(p.shelf);
         if (surf.top) minCases = Math.max(minCases, surf.case + 1);
@@ -1039,7 +681,7 @@ function layoutFor(list, mode) {
         }
         slots.push({
           key: `${s.id}:${vol}`, series: s, vol, look, shelf,
-          x: x + look.thickness / 2, y: look.height / 2, z: behind ? BACK_Z : BOOK_Z, o: 0, pullable: !behind,
+          x: x + look.thickness / 2, y: look.height / 2, z: behind ? BACK_Z : BOOK_Z, q: IDENTITY_Q, pullable: !behind,
         });
         x += look.thickness;
       }
@@ -1467,17 +1109,22 @@ const riserMaterial = new THREE.MeshStandardMaterial({
   color: 0xdcecff, roughness: 0.15, transparent: true, opacity: 0.55, // clear acrylic
 });
 let firstSync = true;
-let inspectedKey = null; // the book pulled out and turned to show its cover
+const gizmo = createRotateGizmo(scene);
+let inspectedKey = null;
+const inspectQuat = new THREE.Quaternion();
+let inspectTargetQuat = null;
+const inspectSpin = { axis: new THREE.Vector3(0, 1, 0), omega: 0 };
+let poseSession = null;
+let heldSpin = null;
 
 // The badge is a child of the scaled book, so undo that scale to keep it square, as wide as the
 // spine, sitting just above the foot of the spine.
-function layBadge(mesh, look, o) {
+function layBadge(mesh, look, q) {
   const { thickness, height } = look;
   const badge = mesh.children[0];
   const across = 0.92;
   const along = (thickness * 0.92) / height;
-  // The badge turns with the book, so turn it back to keep the number upright on a rolled spine.
-  const { roll } = ORIENT[o];
+  const roll = spineBadgeRoll(q);
   const sideways = Math.abs(Math.sin(roll)) > 0.5;
   badge.rotation.z = -roll;
   badge.scale.set(sideways ? along : across, sideways ? across : along, 1);
@@ -1515,13 +1162,13 @@ function syncScene() {
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       mesh.position.copy(slot.position);
-      mesh.quaternion.copy(ORIENT[slot.o].quat); // a book that starts out flat or turned does not topple in
-      if (!firstSync) mesh.position.add(new THREE.Vector3(0, 0.3, 2.5)); // new books slide in from the front
+      quatFromTuple(slot.q, mesh.quaternion);
+      if (!firstSync) mesh.position.add(new THREE.Vector3(0, 0.3, 2.5));
       mesh.add(new THREE.Mesh(badgeGeometry, badgeMaterial(slot.vol)));
       books.set(slot.key, mesh);
       bookGroup.add(mesh);
     }
-    layBadge(mesh, slot.look, slot.o);
+    layBadge(mesh, slot.look, slot.q);
     mesh.material = materialsFor(slot.series, slot.look);
     mesh.scale.set(slot.look.thickness, slot.look.height, BOOK_D);
     mesh.userData.slot = slot; // keep the rest of userData: the fall and turn state live there
@@ -1535,7 +1182,22 @@ function syncScene() {
     bookGroup.remove(mesh);
     books.delete(key);
   }
-  if (inspectedKey && !live.has(inspectedKey)) inspectedKey = null;
+  if (inspectedKey && !live.has(inspectedKey)) {
+    inspectedKey = null;
+    inspectTargetQuat = null;
+    inspectSpin.omega = 0;
+  }
+  if (poseSession) {
+    if (layoutMode !== 'free' || !live.has(poseSession.key)) {
+      closePoseSession(false);
+    } else {
+      poseSession.mesh = books.get(poseSession.key);
+      if (!poseSession.preview) {
+        const slot = poseSession.mesh.userData.slot;
+        gizmo.sync(slot.position, gizmoRadiusFor(slot), { activeAxis: null, blocked: false });
+      }
+    }
+  }
   const ids = new Set(series.map((s) => s.id));
   for (const id of [...seriesMaterials.keys()]) if (!ids.has(id)) disposeMaterials(id);
   firstSync = false;
@@ -1626,19 +1288,29 @@ function focusFigure(id) {
   flyTo(placed.position.clone().add(new THREE.Vector3(0, h / 2, 0)), 4, h + CASE_H / SHELVES);
 }
 
+function positionAngleHud() {
+  const h = window.innerHeight;
+  const rect = freeRect();
+  const baseBottom = h - (rect.y + rect.h) + 12;
+  const extra = actionsEl.hidden ? 0 : actionsEl.offsetHeight + 8;
+  angleHudEl.style.left = `${rect.x + rect.w / 2}px`;
+  angleHudEl.style.bottom = `max(${baseBottom + extra}px, calc(${12 + extra}px + env(safe-area-inset-bottom)))`;
+}
+
 function resize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
   renderer.setSize(w, h, false);
   camera.aspect = w / h;
   // Shift the view so the scene is centred in the area the panel leaves uncovered.
-  const free = freeRect();
-  camera.setViewOffset(w, h, w / 2 - (free.x + free.w / 2), h / 2 - (free.y + free.h / 2), w, h);
+  const rect = freeRect();
+  camera.setViewOffset(w, h, w / 2 - (rect.x + rect.w / 2), h / 2 - (rect.y + rect.h / 2), w, h);
   camera.updateProjectionMatrix();
   updateReach(overviewHeight());
-  actionsEl.style.left = `${free.x + free.w / 2}px`;
-  actionsEl.style.bottom = `max(${h - (free.y + free.h) + 12}px, calc(12px + env(safe-area-inset-bottom)))`;
-  actionsEl.style.maxWidth = `${free.w - 24}px`;
+  actionsEl.style.left = `${rect.x + rect.w / 2}px`;
+  actionsEl.style.bottom = `max(${h - (rect.y + rect.h) + 12}px, calc(12px + env(safe-area-inset-bottom)))`;
+  actionsEl.style.maxWidth = `${rect.w - 24}px`;
+  positionAngleHud();
 }
 window.addEventListener('resize', resize);
 new ResizeObserver(resize).observe(panel);
@@ -1660,6 +1332,10 @@ window.addEventListener(
     if (kind === lastPointer) return;
     lastPointer = kind;
     document.documentElement.dataset.input = kind;
+    if (poseSession) {
+      const slot = poseSession.mesh.userData.slot;
+      gizmo.show(slot.position, gizmoRadiusFor(slot), { touch: kind === 'touch' });
+    }
     renderLayoutNote();
   },
   true,
@@ -1678,9 +1354,9 @@ function pick(event) {
 }
 
 function showTooltip(event) {
-  if (!hovered) {
+  if (!hovered || poseSession || inspectedKey) {
     tooltip.hidden = true;
-    canvas.style.cursor = '';
+    canvas.style.cursor = hovered ? 'pointer' : '';
     return;
   }
   const { series: s, vol } = hovered.userData.slot;
@@ -1696,11 +1372,10 @@ function showTooltip(event) {
   canvas.style.cursor = 'pointer';
 }
 
-// Free float: drag a book to move it. The pointer moves it along the shelf and between shelves,
-// the wheel, the up and down arrows or Shift plus pointer motion move it front to back, and R, T
-// and F turn it a quarter turn at a time. `wantZ` is the depth asked for and `spot.z` the nearest
-// depth where it can rest; `planeZ` keeps the pointer's drag plane still while depth changes.
-let drag = null; // { mesh, slot, offsetX, wantZ, planeZ, anchor, o, event, moved, spot, pointerId }
+let drag = null;
+let inspectDrag = null;
+let gizmoDrag = null;
+let scrubDrag = null;
 let shiftHeld = false;
 const dragPlane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
 
@@ -1744,20 +1419,18 @@ function shelfAt(hit, fixed) {
   return { shelf, floorY: surf.floorY, left: caseX(column, cases) - surf.width / 2 };
 }
 
-const DEPTH_STEP = 0.05;
-const DEPTH_KEY_STEP = 0.15;
-
-// The first z that `fit` accepts, searching outward from `want` both ways inside `range`.
-function nearestDepth(want, [back, front], fit) {
-  for (let k = 0; want - k * DEPTH_STEP >= back - 1e-9 || want + k * DEPTH_STEP <= front + 1e-9; k++) {
-    for (const z of k === 0 ? [want] : [want - k * DEPTH_STEP, want + k * DEPTH_STEP]) {
-      if (z < back - 1e-9 || z > front + 1e-9) continue;
-      const found = fit(z);
-      if (found) return found;
-    }
-  }
-  return null;
+function surfaceOrigin(shelf) {
+  const surf = surface(shelf);
+  const x = caseX(surf.case, layout.cases);
+  return { x, left: x - surf.width / 2, y: surf.floorY };
 }
+
+function worldPosForSpot(shelf, x, y, z) {
+  const o = surfaceOrigin(shelf);
+  return new THREE.Vector3(o.left + x, o.y + y, z);
+}
+
+const gizmoRadiusFor = (slot) => Math.max(slot.look.height, BOOK_D) * 0.72;
 
 // Move what is being dragged (a record with wantZ and anchor) front to back.
 function nudgeDepth(d, dz) {
@@ -1783,11 +1456,6 @@ function shiftDepth(d, hit, range) {
   return d.anchor.shelf;
 }
 
-// Where a book asked to rest at wantZ comes to rest, or null when no depth on the shelf takes it.
-function resolveDepth(shelf, bodies, look, x, wantZ, o) {
-  return nearestDepth(wantZ, zRange(extent(look, o).d), (z) => placeSpot(shelf, bodies, look, x, z, o));
-}
-
 // Figures: drag one to another spot or shelf, in any layout. In free float it moves front to back
 // like a book; in the packed layouts it stands at the front edge.
 let figDrag = null; // { group, fig, event, offsetX, wantZ, planeZ, anchor, moved, spot, pointerId }
@@ -1796,15 +1464,17 @@ function updateFigDrag() {
   const { fig } = figDrag;
   const hit = planeHit(figDrag.event, figDrag.planeZ);
   if (!hit) return false;
-  const free = layoutMode === 'free';
+  const isFree = layoutMode === 'free';
   const range = zRange(FIGURE_SIZES[fig.size].w);
-  const fixed = free ? shiftDepth(figDrag, hit, range) : undefined;
+  const fixed = isFree ? shiftDepth(figDrag, hit, range) : undefined;
   const { shelf, floorY, left } = shelfAt(hit, fixed);
   const x = hit.x - figDrag.offsetX - left;
   const fits = (z) => figureFits(figures, fig.id, fig.size, shelf, x, z);
-  const fit = free ? nearestDepth(clamp(figDrag.wantZ, range[0], Math.max(...range)), range, fits) : fits(Infinity);
+  const fit = isFree
+    ? physics.nearestDepth(clamp(figDrag.wantZ, range[0], Math.max(...range)), range, fits)
+    : fits(Infinity);
   if (!fit) return false;
-  if (free) figDrag.wantZ = clamp(figDrag.wantZ, range[0], Math.max(...range));
+  if (isFree) figDrag.wantZ = clamp(figDrag.wantZ, range[0], Math.max(...range));
   figDrag.spot = { shelf, x: fit.x, z: fit.z, position: new THREE.Vector3(left + fit.x, floorY, fit.z) };
   return true;
 }
@@ -1859,9 +1529,238 @@ function endShelfDrag(keep) {
   changeDims({ boards }, false);
 }
 
+const BLOCKER_TEXT = {
+  wall: 'Touches wall',
+  ceiling: 'Hits shelf board',
+  neighbour: 'Blocked by neighbour',
+  figure: 'Blocked by figure',
+  depth: 'Hits depth limit',
+};
+
+const angleHudEl = document.getElementById('angle-hud');
+let angleHudTimer = 0;
+
+function showAngleHud(axisIndex, q, status) {
+  clearTimeout(angleHudTimer);
+  const e = poseToEuler(q);
+  let main;
+  if (axisIndex === 1) main = `Yaw ${Math.round(e.yaw)}°`;
+  else if (axisIndex === 0) main = `Pitch ${Math.round(e.pitch)}°`;
+  else if (axisIndex === 2) main = `Roll ${Math.round(e.roll)}°`;
+  else main = `Y ${Math.round(e.yaw)}° · P ${Math.round(e.pitch)}° · R ${Math.round(e.roll)}°`;
+
+  const note = status?.blocked
+    ? BLOCKER_TEXT[status.stoppedBy] || 'Blocked'
+    : status?.willTip
+      ? 'Needs support'
+      : '';
+  angleHudEl.replaceChildren(main);
+  if (note) {
+    const tag = document.createElement('span');
+    tag.className = status?.blocked ? 'hud-blocked' : 'hud-warn';
+    tag.textContent = ` · ${note}`;
+    angleHudEl.append(tag);
+  }
+  angleHudEl.dataset.state = status?.blocked ? 'blocked' : status?.willTip ? 'warn' : 'ok';
+  angleHudEl.hidden = false;
+  positionAngleHud();
+}
+
+function flashAngleHud(axisIndex, q, status, ms = 1400) {
+  showAngleHud(axisIndex, q, status);
+  angleHudTimer = setTimeout(hideAngleHud, ms);
+}
+
+function hideAngleHud() {
+  clearTimeout(angleHudTimer);
+  angleHudEl.hidden = true;
+}
+
+const INSPECT_PRESETS = {
+  front: COVER_OUT_Q,
+  spine: IDENTITY_Q,
+  back: poseFromEuler(90, 0, 0),
+  top: poseFromEuler(0, 90, 0),
+  reset: COVER_OUT_Q,
+};
+
+function openInspect(slot) {
+  if (poseSession) closePoseSession(false);
+  inspectedKey = slot.key;
+  tooltip.hidden = true;
+  quatFromTuple(COVER_OUT_Q, inspectQuat);
+  inspectTargetQuat = null;
+  inspectSpin.axis.set(0, 1, 0);
+  inspectSpin.omega = 0;
+  useLargeCover(slot.series.id);
+  flyTo(new THREE.Vector3(slot.position.x, slot.position.y, INSPECT_Z), 3, 2.6, 5.5);
+  if (groupId !== slot.series.id) groupId = null;
+  select(slot.series.id, { reveal: true });
+  renderLayoutNote();
+}
+
+function closeInspect() {
+  if (!inspectedKey) return;
+  const mesh = books.get(inspectedKey);
+  if (mesh) layBadge(mesh, mesh.userData.slot.look, mesh.userData.slot.q);
+  inspectedKey = null;
+  inspectTargetQuat = null;
+  inspectSpin.omega = 0;
+  renderLayoutNote();
+}
+
+function setInspectPreset(name) {
+  const q = INSPECT_PRESETS[name];
+  if (!q || !inspectedKey) return;
+  inspectSpin.omega = 0;
+  inspectTargetQuat = quatFromTuple(q);
+}
+
+function rotateInspectStep(axisIndex, angleRad) {
+  if (!inspectedKey) return;
+  inspectSpin.omega = 0;
+  const base = inspectTargetQuat ?? inspectQuat;
+  inspectTargetQuat = quatFromTuple(rotateWorldAxis(tupleFromQuat(base), axisIndex, angleRad));
+}
+
+function keepInspectAngle() {
+  if (!inspectedKey || layoutMode !== 'free') return;
+  const mesh = books.get(inspectedKey);
+  if (!mesh) return;
+  const slot = mesh.userData.slot;
+  const targetQ = tupleFromQuat(inspectTargetQuat ?? inspectQuat);
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const res = physics.fitRotation(slot.shelf, others, slot.look, { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q }, targetQ);
+  mesh.userData.eased = true;
+  closeInspect();
+  moveBook(slot, { ...res, shelf: slot.shelf });
+  if (res.blocked || res.willTip) flashAngleHud(null, res.q, res);
+}
+
+function endInspectDrag() {
+  inspectDrag = null;
+  controls.enabled = true;
+  canvas.style.cursor = '';
+}
+
+function openPoseSession(slot, { axis = 1 } = {}) {
+  if (!slot || layoutMode !== 'free') return;
+  const mesh = books.get(slot.key);
+  if (!mesh) return;
+  if (inspectedKey) closeInspect();
+  tooltip.hidden = true;
+  poseSession = {
+    key: slot.key,
+    mesh,
+    originPose: { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q },
+    preview: null,
+    activeAxis: axis,
+    snap: true,
+  };
+  gizmo.show(slot.position, gizmoRadiusFor(slot), { touch: lastPointer === 'touch' });
+  gizmo.sync(slot.position, gizmoRadiusFor(slot), { activeAxis: null, blocked: false });
+  select(slot.series.id, { reveal: true });
+  renderActions();
+}
+
+function closePoseSession(restoreOrigin = false) {
+  if (!poseSession) return;
+  const session = poseSession;
+  if (gizmoDrag) endGizmoDrag(false);
+  if (scrubDrag) scrubDrag = null;
+  poseSession = null;
+  gizmo.hide();
+  hideAngleHud();
+  const mesh = books.get(session.key);
+  const slot = mesh?.userData.slot;
+  if (restoreOrigin && slot && layoutMode === 'free') {
+    const { originPose } = session;
+    const same =
+      originPose.shelf === slot.shelf &&
+      quatEqual(originPose.q, slot.q) &&
+      Math.hypot(originPose.x - slot.x, originPose.y - slot.y, originPose.z - slot.z) < 1e-4;
+    if (!same) {
+      mesh.userData.eased = true;
+      moveBook(slot, originPose);
+    } else {
+      layBadge(mesh, slot.look, slot.q);
+    }
+  } else if (mesh && slot) {
+    layBadge(mesh, slot.look, slot.q);
+  }
+  renderActions();
+}
+
+function applySessionPreview(basePose, targetQ, axisIndex, { snap = true, startAngle = null, deltaAngle = null } = {}) {
+  if (!poseSession) return null;
+  const slot = poseSession.mesh.userData.slot;
+  const qUse = snap ? snapPoseDetent(targetQ, axisIndex) : targetQ;
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const res = physics.fitRotation(slot.shelf, others, slot.look, basePose, qUse);
+  const pos = worldPosForSpot(slot.shelf, res.x, res.y, res.z);
+  poseSession.preview = { ...res, shelf: slot.shelf, position: pos };
+  layBadge(poseSession.mesh, slot.look, res.q);
+  gizmo.sync(pos, gizmoRadiusFor(slot), { activeAxis: axisIndex, blocked: res.blocked });
+  if (axisIndex !== null && startAngle !== null && deltaAngle !== null) {
+    gizmo.setAngleArc(axisIndex, startAngle, deltaAngle, res.blocked);
+  } else {
+    gizmo.setAngleArc(null, 0, 0, false);
+  }
+  showAngleHud(axisIndex, res.q, res);
+  updateAngleStripReadout(res.q);
+  return poseSession.preview;
+}
+
+function endGizmoDrag(commit = true) {
+  if (!gizmoDrag) return;
+  const { moved } = gizmoDrag;
+  gizmoDrag = null;
+  controls.enabled = true;
+  canvas.style.cursor = '';
+  if (!poseSession) return;
+  const preview = poseSession.preview;
+  const slot = poseSession.mesh.userData.slot;
+  poseSession.preview = null;
+  gizmo.setAngleArc(null, 0, 0, false);
+  if (commit && moved && preview) {
+    poseSession.mesh.userData.eased = true;
+    moveBook(slot, preview);
+    const updated = books.get(poseSession.key)?.userData.slot;
+    if (updated) {
+      gizmo.sync(updated.position, gizmoRadiusFor(updated), { activeAxis: null, blocked: false });
+      updateAngleStripReadout(updated.q);
+    }
+    if (preview.blocked || preview.willTip) flashAngleHud(poseSession.activeAxis, preview.q, preview);
+    else hideAngleHud();
+  } else {
+    layBadge(poseSession.mesh, slot.look, slot.q);
+    gizmo.sync(slot.position, gizmoRadiusFor(slot), { activeAxis: null, blocked: false });
+    updateAngleStripReadout(slot.q);
+    hideAngleHud();
+  }
+}
+
+function stepPoseSession(deltaDeg) {
+  if (!poseSession) return;
+  const slot = poseSession.mesh.userData.slot;
+  const axis = poseSession.activeAxis ?? 1;
+  const originPose = { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q };
+  const targetQ = rotateWorldAxis(slot.q, axis, THREE.MathUtils.degToRad(deltaDeg));
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const res = physics.fitRotation(slot.shelf, others, slot.look, originPose, targetQ);
+  poseSession.mesh.userData.eased = true;
+  moveBook(slot, { ...res, shelf: slot.shelf });
+  const updated = books.get(poseSession.key)?.userData.slot;
+  if (updated) {
+    gizmo.sync(updated.position, gizmoRadiusFor(updated), { activeAxis: null, blocked: false });
+    updateAngleStripReadout(updated.q);
+  }
+  flashAngleHud(axis, res.q, res);
+}
+
 // Whether an event comes from the pointer holding the current grab, or no grab is on.
 function ownPointer(event) {
-  const grab = drag || figDrag || shelfDrag;
+  const grab = gizmoDrag || inspectDrag || figDrag || shelfDrag || drag;
   return !grab || grab.pointerId === event.pointerId;
 }
 
@@ -1870,12 +1769,14 @@ function ownPointer(event) {
 // saw its press because it was disabled.
 let replaying = false;
 function cancelGrabForGesture() {
-  const grab = drag || figDrag || shelfDrag;
+  const grab = gizmoDrag || inspectDrag || figDrag || shelfDrag || drag;
   if (!grab || (grab === shelfDrag ? grab.far : grab.moved)) return;
   const { event } = grab;
-  if (drag) endDrag();
+  if (gizmoDrag) endGizmoDrag(false);
+  if (inspectDrag) endInspectDrag();
   if (figDrag) endFigDrag();
   if (shelfDrag) endShelfDrag(false);
+  if (drag) endDrag();
   replaying = true;
   canvas.dispatchEvent(
     new PointerEvent('pointerdown', {
@@ -1887,8 +1788,8 @@ function cancelGrabForGesture() {
   replaying = false;
 }
 
-// Runs before OrbitControls sees the press, so grabbing a book or a board does not also orbit
-// the camera.
+// Runs before OrbitControls sees the press, so grabbing a gizmo, inspected book, figure, board,
+// or free-float book does not also orbit the camera.
 window.addEventListener(
   'pointerdown',
   (event) => {
@@ -1897,10 +1798,86 @@ window.addEventListener(
       cancelGrabForGesture();
       return;
     }
-    if (event.button !== 0 || drag || shelfDrag || figDrag) return;
+    if (event.button !== 0 || gizmoDrag || inspectDrag || drag || shelfDrag || figDrag) return;
+    shiftHeld = event.shiftKey;
+
+    if (poseSession && layoutMode === 'free') {
+      pointer.set((event.clientX / window.innerWidth) * 2 - 1, -(event.clientY / window.innerHeight) * 2 + 1);
+      raycaster.setFromCamera(pointer, camera);
+      const handle = gizmo.pickHandle(raycaster);
+      if (handle) {
+        const slot = poseSession.mesh.userData.slot;
+        const basePose = { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q };
+        const center = slot.position.clone();
+        let startAngle = 0;
+        let lastAngle = 0;
+        let angleMode = 'plane';
+        if (handle.kind === 'ring') {
+          const hit = ringAngleFromPointer(raycaster, center, handle.axis, camera);
+          if (hit) {
+            startAngle = hit.angle;
+            lastAngle = hit.angle;
+            angleMode = hit.mode;
+          }
+          poseSession.activeAxis = handle.axis;
+        } else {
+          poseSession.activeAxis = null;
+        }
+        gizmoDrag = {
+          handle,
+          basePose,
+          center,
+          startAngle,
+          lastAngle,
+          cumDelta: 0,
+          angleMode,
+          currentQuat: quatFromTuple(slot.q),
+          lastX: event.clientX,
+          lastY: event.clientY,
+          pointerId: event.pointerId,
+          event,
+          moved: false,
+        };
+        hovered = null;
+        tooltip.hidden = true;
+        controls.enabled = false;
+        canvas.style.cursor = 'grabbing';
+        canvas.setPointerCapture(event.pointerId);
+        renderActions();
+        return;
+      }
+    }
+
+    if (inspectedKey) {
+      const inspMesh = books.get(inspectedKey);
+      if (inspMesh) {
+        const { look } = inspMesh.userData.slot;
+        const bookRadius = Math.hypot(look.thickness, look.height, BOOK_D) / 2;
+        if (hitTestScreen(event.clientX, event.clientY, inspMesh.position, bookRadius, camera, canvas.getBoundingClientRect(), 1.3)) {
+          inspectTargetQuat = null;
+          inspectSpin.omega = 0;
+          inspectDrag = {
+            key: inspectedKey,
+            mesh: inspMesh,
+            pointerId: event.pointerId,
+            event,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastX: event.clientX,
+            lastY: event.clientY,
+            lastTime: performance.now(),
+            moved: false,
+          };
+          hovered = null;
+          controls.enabled = false;
+          canvas.setPointerCapture(event.pointerId);
+          return;
+        }
+      }
+    }
+
     const mesh = pickAny(event);
     if (!mesh) return;
-    shiftHeld = event.shiftKey;
     if (mesh.userData.figure) {
       const fig = mesh.userData.figure;
       const hit = planeHit(event, mesh.userData.position.z);
@@ -1927,11 +1904,12 @@ window.addEventListener(
     }
     if (layoutMode !== 'free') return;
     const { slot } = mesh.userData;
-    const hit = planeHit(event, slot.z + BOOK_D / 2);
+    const planeZ = slot.z + extent(slot.look, slot.q, BOOK_D).d / 2;
+    const hit = planeHit(event, planeZ);
     drag = {
       mesh, slot, event,
       offsetX: hit ? hit.x - slot.position.x : 0,
-      wantZ: slot.z, planeZ: slot.z + BOOK_D / 2, anchor: null, o: slot.o, moved: false, spot: null,
+      wantZ: slot.z, planeZ, anchor: null, q: slot.q, moved: false, spot: null,
       pointerId: event.pointerId,
     };
     controls.enabled = false;
@@ -1942,22 +1920,27 @@ window.addEventListener(
 
 function startMoving() {
   drag.moved = true;
-  inspectedKey = null;
+  if (inspectedKey) closeInspect();
+  if (poseSession) closePoseSession(false);
   hovered = null;
   tooltip.hidden = true;
   canvas.style.cursor = 'grabbing';
 }
 
-// Work out where the dragged book would rest under the pointer. False when it does not fit there.
 function updateDrag() {
   const hit = planeHit(drag.event, drag.planeZ);
   if (!hit) return false;
-  const range = zRange(extent(drag.slot.look, drag.o).d);
+  const range = zRange(extent(drag.slot.look, drag.q, BOOK_D).d);
   const fixed = shiftDepth(drag, hit, range);
   drag.wantZ = clamp(drag.wantZ, range[0], Math.max(...range));
   const { shelf, floorY, left } = shelfAt(hit, fixed);
-  const spot = resolveDepth(
-    shelf, bodiesIn(free.books, shelf, drag.slot.key), drag.slot.look, hit.x - drag.offsetX - left, drag.wantZ, drag.o,
+  const spot = physics.resolveDepth(
+    shelf,
+    physics.bodiesIn(free.books, shelf, drag.slot.key),
+    drag.slot.look,
+    hit.x - drag.offsetX - left,
+    drag.wantZ,
+    drag.q,
   );
   if (!spot) return false;
   drag.spot = { ...spot, shelf, position: new THREE.Vector3(left + spot.x, floorY + spot.y, spot.z) };
@@ -1965,40 +1948,44 @@ function updateDrag() {
 }
 
 function endDrag() {
-  layBadge(drag.mesh, drag.slot.look, drag.slot.o); // a move that goes through re-lays it
+  if (heldSpin?.targetKind === 'drag') {
+    heldSpin = null;
+    hideAngleHud();
+  }
+  layBadge(drag.mesh, drag.slot.look, drag.slot.q);
   drag = null;
   controls.enabled = true;
   canvas.style.cursor = '';
 }
 
 function moveBook(slot, spot) {
-  const same = spot.shelf === slot.shelf && spot.o === slot.o && !spot.pushed &&
+  const same =
+    spot.shelf === slot.shelf &&
+    quatEqual(spot.q, slot.q) &&
+    !spot.pushed &&
     Math.hypot(spot.x - slot.x, spot.y - slot.y, spot.z - slot.z) < 1e-4;
   if (same) return;
   snapshot();
-  const books = { ...free.books, [slot.key]: { shelf: spot.shelf, x: spot.x, y: spot.y, z: spot.z, o: spot.o } };
-  for (const [key, { x }] of Object.entries(spot.pushed ?? {})) books[key] = { ...books[key], x };
-  stabilize(books, slot.shelf); // whatever stood on it or leaned on it falls
-  if (spot.shelf !== slot.shelf) stabilize(books, spot.shelf);
-  apply(series, { ...free, books });
+  const nextBooks = { ...free.books, [slot.key]: { shelf: spot.shelf, x: spot.x, y: spot.y, z: spot.z, q: spot.q } };
+  for (const [key, { x }] of Object.entries(spot.pushed ?? {})) nextBooks[key] = { ...nextBooks[key], x };
+  physics.stabilize(nextBooks, slot.shelf);
+  if (spot.shelf !== slot.shelf) physics.stabilize(nextBooks, spot.shelf);
+  apply(series, { ...free, books: nextBooks });
 }
 
-// Move a whole series: stand its volumes in order in a row that starts where the book was
-// dropped. Volumes that do not fit there go into the next gaps, on that shelf and then the ones
-// after it.
 function moveSeries(slot, spot) {
   const { series: moving, look } = slot;
-  const { w, h } = extent(look, 0);
+  const { w, h } = extent(look, IDENTITY_Q, BOOK_D);
   snapshot();
-  const books = { ...free.books };
+  const nextBooks = { ...free.books };
   const touched = new Set();
   const keys = [];
   for (let vol = 1; vol <= moving.count; vol++) {
     const key = `${moving.id}:${vol}`;
     keys.push(key);
-    if (!books[key]) continue;
-    touched.add(books[key].shelf);
-    delete books[key];
+    if (!nextBooks[key]) continue;
+    touched.add(nextBooks[key].shelf);
+    delete nextBooks[key];
   }
   let shelf = spot.shelf;
   let z = spot.z;
@@ -2006,28 +1993,26 @@ function moveSeries(slot, spot) {
   for (const key of keys) {
     let place = null;
     if (x + w / 2 <= surface(shelf).width + 1e-9) {
-      const next = dropSpot(shelf, bodiesIn(books, shelf), look, x, z, 0);
+      const next = physics.dropSpot(shelf, physics.bodiesIn(nextBooks, shelf), look, x, z, IDENTITY_Q);
       if (next && Math.abs(next.x - x) < 1e-6 && Math.abs(next.z - z) < 1e-6) place = { shelf, ...next };
     }
     if (!place) {
-      const gap = firstGap(books, w, h, surface(shelf).top ? 0 : shelf); // firstGap only walks interior shelves
-      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, o: 0 };
+      const gap = firstGap(nextBooks, w, h, surface(shelf).top ? 0 : shelf);
+      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, q: IDENTITY_Q };
     }
-    books[key] = place;
+    nextBooks[key] = place;
     touched.add(place.shelf);
     ({ shelf, z } = place);
     x = place.x + w;
   }
-  for (const index of touched) stabilize(books, index);
-  apply(series, { ...free, books });
+  for (const index of touched) physics.stabilize(nextBooks, index);
+  apply(series, { ...free, books: nextBooks });
 }
 
-// Which series to move as one when a book is dropped: the one picked with a right-click, or any
-// series that the keep-together option says must follow the book to its new shelf or bookcase.
 const TOGETHER_KEY = 'manga-shelf-together-v1';
 const TOGETHER_MODES = ['off', 'shelf', 'bookcase'];
 let keepTogether = TOGETHER_MODES.includes(localStorage.getItem(TOGETHER_KEY)) ? localStorage.getItem(TOGETHER_KEY) : 'off';
-let groupId = null; // series picked with a right-click
+let groupId = null;
 
 function dropBook(slot, spot) {
   const follows =
@@ -2038,36 +2023,78 @@ function dropBook(slot, spot) {
   else moveBook(slot, spot);
 }
 
-// Stand a fallen or turned book back up, spine out. It goes where it is if it can stand there,
-// and otherwise against the nearest wall or neighbour on its shelf that will hold it up.
 function standUp(slot) {
-  if (slot.o === 0) return;
-  const others = bodiesIn(free.books, slot.shelf, slot.key);
-  const upright = extent(slot.look, 0);
+  if (!slot || quatEqual(slot.q, IDENTITY_Q)) return;
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const upright = extent(slot.look, IDENTITY_Q, BOOK_D);
   const surf = surface(slot.shelf);
+  const halfExtents = [slot.look.thickness / 2, slot.look.height / 2, BOOK_D / 2];
   const stands = (spot) =>
-    !unstable([...others, { key: slot.key, shelf: slot.shelf, ...spot, ...upright }], surf).some((f) => f.body.key === slot.key);
-  const here = { ...upright, x: slot.x, y: upright.h / 2, z: clamp(slot.z, ...zRange(upright.d)) };
-  for (const place of [here, ...leanSpots(here, others, surf, Infinity)]) {
-    const spot = dropSpot(slot.shelf, others, slot.look, place.x, place.z, 0, true);
+    !physics
+      .unstable([...others, makeOBB(slot.key, slot.shelf, spot.x, spot.y, spot.z, spot.q, halfExtents)], surf)
+      .some((f) => f.body.key === slot.key);
+  const [back, front] = zRange(upright.d);
+  const here = makeOBB(
+    slot.key,
+    slot.shelf,
+    slot.x,
+    upright.h / 2,
+    clamp(slot.z, back, Math.max(back, front)),
+    IDENTITY_Q,
+    halfExtents,
+  );
+  for (const place of [here, ...physics.leanSpots(here, others, surf, Infinity)]) {
+    const spot = physics.dropSpot(slot.shelf, others, slot.look, place.x, place.z, IDENTITY_Q, true);
     if (spot && stands(spot)) {
+      const mesh = books.get(slot.key);
+      if (mesh) mesh.userData.eased = true;
       moveBook(slot, { ...spot, shelf: slot.shelf });
       return;
     }
   }
 }
 
-// Turn a resting book a quarter turn about one shelf axis, where it stands.
 function turnInPlace(slot, axis) {
-  const spot = dropSpot(slot.shelf, bodiesIn(free.books, slot.shelf, slot.key), slot.look, slot.x, slot.z, TURNS[slot.o][axis]);
-  if (spot) moveBook(slot, { ...spot, shelf: slot.shelf });
+  const targetQ = quarterTurn(slot.q, axis);
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const direct = physics.dropSpot(slot.shelf, others, slot.look, slot.x, slot.z, targetQ);
+  const mesh = books.get(slot.key);
+  if (direct) {
+    if (mesh) mesh.userData.eased = true;
+    moveBook(slot, { ...direct, shelf: slot.shelf });
+    return;
+  }
+  const fit = physics.fitRotation(slot.shelf, others, slot.look, { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q }, targetQ);
+  if (!fit.blocked) {
+    if (mesh) mesh.userData.eased = true;
+    moveBook(slot, { ...fit, shelf: slot.shelf });
+  } else {
+    flashAngleHud(axis, slot.q, fit);
+  }
 }
 
-// Push a resting book back (dz < 0) or pull it forward to the nearest depth that fits that way.
+function nudgeYawInPlace(slot, deltaDeg) {
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const originPose = { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q };
+  const targetQ = rotateWorldAxis(slot.q, 1, THREE.MathUtils.degToRad(deltaDeg));
+  const res = physics.fitRotation(slot.shelf, others, slot.look, originPose, targetQ);
+  const mesh = books.get(slot.key);
+  if (mesh) mesh.userData.eased = true;
+  moveBook(slot, { ...res, shelf: slot.shelf });
+  if (poseSession && poseSession.key === slot.key) {
+    const updated = books.get(slot.key)?.userData.slot;
+    if (updated) {
+      gizmo.sync(updated.position, gizmoRadiusFor(updated), { activeAxis: null, blocked: false });
+      updateAngleStripReadout(updated.q);
+    }
+  }
+  flashAngleHud(1, res.q, res);
+}
+
 function pushBook(slot, dz) {
-  const range = zRange(extent(slot.look, slot.o).d);
+  const range = zRange(extent(slot.look, slot.q, BOOK_D).d);
   const want = clamp(slot.z + dz, range[0], Math.max(...range));
-  const spot = resolveDepth(slot.shelf, bodiesIn(free.books, slot.shelf, slot.key), slot.look, slot.x, want, slot.o);
+  const spot = physics.resolveDepth(slot.shelf, physics.bodiesIn(free.books, slot.shelf, slot.key), slot.look, slot.x, want, slot.q);
   if (spot && (spot.z - slot.z) * dz > 1e-6) moveBook(slot, { ...spot, shelf: slot.shelf });
 }
 
@@ -2081,54 +2108,132 @@ function moveFigure(id, shelf, x, z = Infinity) {
 function pushFigure(f, dz) {
   const range = zRange(FIGURE_SIZES[f.size].w);
   const want = clamp(figureZ(f) + dz, range[0], Math.max(...range));
-  const fit = nearestDepth(want, range, (z) => figureFits(figures, f.id, f.size, f.shelf, f.x, z));
+  const fit = physics.nearestDepth(want, range, (z) => figureFits(figures, f.id, f.size, f.shelf, f.x, z));
   if (fit && (fit.z - figureZ(f)) * dz > 1e-6) moveFigure(f.id, f.shelf, f.x, fit.z);
 }
 
-// Touch has no hover, keys or right button, so a tapped book or figure becomes the target of a bar
-// of buttons. The keys that do the same with a mouse read this table too.
 let actionTarget = null; // { kind: 'book', key } | { kind: 'figure', id } | null
 const targetItem = (target) =>
   target?.kind === 'book' ? books.get(target.key)?.userData.slot : figures.find((f) => f.id === target?.id);
 
 function endActions() {
   actionTarget = null;
-  inspectedKey = null;
+  if (poseSession) closePoseSession(false);
+  if (inspectedKey) closeInspect();
   groupId = null;
   renderLayoutNote();
 }
 
-const turn = (slot, { axis }) => turnInPlace(slot, axis);
-const push = (item, { dz }, kind) => (kind === 'book' ? pushBook(item, dz) : pushFigure(item, dz));
-const ACTIONS = [
-  { id: 'roll', key: 'r', label: 'Roll', axis: 2, kinds: ['book'], modes: ['free'], run: turn },
-  { id: 'turn', key: 't', label: 'Turn', axis: 1, kinds: ['book'], modes: ['free'], run: turn },
-  { id: 'tip', key: 'f', label: 'Tip over', axis: 0, kinds: ['book'], modes: ['free'], run: turn },
-  { id: 'stand', label: 'Stand up', kinds: ['book'], modes: ['free'], run: standUp },
-  { id: 'back', key: 'ArrowUp', label: 'Push back', dz: -DEPTH_KEY_STEP, kinds: ['book', 'figure'], modes: ['free'], run: push },
-  { id: 'forward', key: 'ArrowDown', label: 'Pull forward', dz: DEPTH_KEY_STEP, kinds: ['book', 'figure'], modes: ['free'], run: push },
-  {
-    id: 'series', label: 'Move whole series', kinds: ['book'], modes: ['free'],
-    run: (slot) => {
-      groupId = groupId === slot.series.id ? null : slot.series.id;
-      renderLayoutNote();
-    },
-  },
-  { id: 'done', label: 'Done', kinds: ['book', 'figure'], modes: LAYOUT_MODES, run: endActions },
-];
-const actionFor = (key) => ACTIONS.find((action) => action.key === (key.length === 1 ? key.toLowerCase() : key));
+const KEY_TURNS = { r: 2, t: 1, f: 0 };
+const KEY_DEPTH = { ArrowUp: -DEPTH_KEY_STEP, ArrowDown: DEPTH_KEY_STEP };
 
 const actionsEl = document.getElementById('book-actions');
-const actionButtons = new Map(
-  ACTIONS.map((action) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.textContent = action.label;
-    button.dataset.action = action.id;
-    actionsEl.append(button);
-    return [action.id, button];
-  }),
-);
+
+function makeBtn(label, action, extra = {}) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.textContent = label;
+  btn.dataset.action = action;
+  for (const [k, v] of Object.entries(extra)) btn.dataset[k] = v;
+  return btn;
+}
+
+const angleStripEl = document.createElement('div');
+angleStripEl.className = 'angle-strip';
+const angleTopEl = document.createElement('div');
+angleTopEl.className = 'angle-top';
+const angleTabsEl = document.createElement('div');
+angleTabsEl.className = 'angle-tabs';
+const AXIS_TAB_SPEC = [
+  { label: 'Yaw', axis: '1' },
+  { label: 'Pitch', axis: '0' },
+  { label: 'Roll', axis: '2' },
+  { label: 'Free', axis: 'free' },
+];
+const axisTabButtons = AXIS_TAB_SPEC.map(({ label, axis }) => {
+  const btn = makeBtn(label, 'angle-axis', { axis });
+  angleTabsEl.append(btn);
+  return btn;
+});
+const angleMetaEl = document.createElement('div');
+angleMetaEl.className = 'angle-meta';
+const angleReadoutEl = document.createElement('span');
+angleReadoutEl.className = 'angle-readout';
+const angleSnapBtn = makeBtn('Snap', 'angle-snap');
+angleSnapBtn.className = 'angle-snap';
+angleMetaEl.append(angleReadoutEl, angleSnapBtn);
+angleTopEl.append(angleTabsEl, angleMetaEl);
+
+const scrubberEl = document.createElement('div');
+scrubberEl.className = 'angle-scrubber';
+const scrubberHintEl = document.createElement('span');
+scrubberHintEl.className = 'angle-scrubber-hint';
+scrubberEl.append(scrubberHintEl);
+
+const angleQuickEl = document.createElement('div');
+angleQuickEl.className = 'angle-quick';
+const angleMinus90Btn = makeBtn('−90°', 'angle-minus90');
+const anglePlus90Btn = makeBtn('+90°', 'angle-plus90');
+const angleStandBtn = makeBtn('Stand up', 'angle-stand');
+const angleDoneBtn = makeBtn('Done', 'done');
+angleQuickEl.append(angleMinus90Btn, anglePlus90Btn, angleStandBtn, angleDoneBtn);
+
+angleStripEl.append(angleTopEl, scrubberEl, angleQuickEl);
+
+const inspectRowEl = document.createElement('div');
+inspectRowEl.className = 'action-row';
+const inspectButtons = {
+  front: makeBtn('Front', 'inspect-front'),
+  spine: makeBtn('Spine', 'inspect-spine'),
+  back: makeBtn('Back', 'inspect-back'),
+  top: makeBtn('Top', 'inspect-top'),
+  reset: makeBtn('Reset', 'inspect-reset'),
+  keep: makeBtn('Keep angle', 'keep-angle'),
+  done: makeBtn('Done', 'done'),
+};
+inspectRowEl.append(...Object.values(inspectButtons));
+
+const shelfRowEl = document.createElement('div');
+shelfRowEl.className = 'action-row';
+const shelfButtons = {
+  angle: makeBtn('360° Angle', 'open-angle'),
+  stand: makeBtn('Stand up', 'stand'),
+  back: makeBtn('Push back', 'back'),
+  forward: makeBtn('Pull forward', 'forward'),
+  series: makeBtn('Move whole series', 'series'),
+  done: makeBtn('Done', 'done'),
+};
+shelfRowEl.append(...Object.values(shelfButtons));
+
+actionsEl.append(angleStripEl, inspectRowEl, shelfRowEl);
+
+function updateAngleStripReadout(q) {
+  if (!poseSession) return;
+  const e = poseToEuler(q);
+  const axis = poseSession.activeAxis;
+  let deg = 0;
+  if (axis === 1) {
+    deg = Math.round(e.yaw);
+    angleReadoutEl.textContent = `${deg}°`;
+    scrubberEl.dataset.mode = 'axis';
+    scrubberHintEl.textContent = 'Drag to yaw';
+  } else if (axis === 0) {
+    deg = Math.round(e.pitch);
+    angleReadoutEl.textContent = `${deg}°`;
+    scrubberEl.dataset.mode = 'axis';
+    scrubberHintEl.textContent = 'Drag to pitch';
+  } else if (axis === 2) {
+    deg = Math.round(e.roll);
+    angleReadoutEl.textContent = `${deg}°`;
+    scrubberEl.dataset.mode = 'axis';
+    scrubberHintEl.textContent = 'Drag to roll';
+  } else {
+    angleReadoutEl.textContent = `${Math.round(e.yaw)}°/${Math.round(e.pitch)}°/${Math.round(e.roll)}°`;
+    scrubberEl.dataset.mode = 'free';
+    scrubberHintEl.textContent = 'Drag to tumble';
+  }
+  scrubberEl.style.setProperty('--ruler-offset', `${(deg * 72) / 90}px`);
+}
 
 function setTarget(target) {
   actionTarget = target;
@@ -2138,20 +2243,189 @@ function setTarget(target) {
 function renderActions() {
   const item = actionTarget && targetItem(actionTarget);
   if (!item) actionTarget = null;
-  const applies = (action) => actionTarget && action.kinds.includes(actionTarget.kind) && action.modes.includes(layoutMode);
-  for (const action of ACTIONS) actionButtons.get(action.id).hidden = !applies(action);
-  actionsEl.hidden = lastPointer !== 'touch' || !ACTIONS.some((action) => action.id !== 'done' && applies(action));
-  if (actionTarget?.kind !== 'book') return;
-  actionButtons.get('stand').disabled = item.o === 0;
-  actionButtons.get('series').setAttribute('aria-pressed', String(groupId === item.series.id));
+
+  angleStripEl.hidden = true;
+  inspectRowEl.hidden = true;
+  shelfRowEl.hidden = true;
+
+  if (poseSession && layoutMode === 'free') {
+    const slot = poseSession.mesh.userData.slot;
+    angleStripEl.hidden = false;
+    const axisKey = poseSession.activeAxis === null ? 'free' : String(poseSession.activeAxis);
+    for (const btn of axisTabButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.axis === axisKey));
+    }
+    angleSnapBtn.setAttribute('aria-pressed', String(poseSession.snap));
+    angleStandBtn.disabled = quatEqual(slot.q, IDENTITY_Q);
+    updateAngleStripReadout(poseSession.preview ? poseSession.preview.q : slot.q);
+    actionsEl.hidden = false;
+    positionAngleHud();
+    return;
+  }
+
+  const showInspect = Boolean(inspectedKey && books.has(inspectedKey));
+  const showTouchFree =
+    lastPointer === 'touch' &&
+    layoutMode === 'free' &&
+    Boolean(actionTarget) &&
+    (actionTarget.kind === 'book' || actionTarget.kind === 'figure');
+
+  if (showInspect) {
+    inspectRowEl.hidden = false;
+    inspectButtons.keep.hidden = layoutMode !== 'free';
+    inspectButtons.done.hidden = showTouchFree;
+  }
+
+  if (showTouchFree) {
+    shelfRowEl.hidden = false;
+    const isBook = actionTarget.kind === 'book';
+    shelfButtons.angle.hidden = !isBook;
+    shelfButtons.stand.hidden = !isBook;
+    shelfButtons.series.hidden = !isBook;
+    shelfButtons.back.hidden = false;
+    shelfButtons.forward.hidden = false;
+    shelfButtons.done.hidden = false;
+    if (isBook && item) {
+      shelfButtons.stand.disabled = quatEqual(item.q, IDENTITY_Q);
+      shelfButtons.series.setAttribute('aria-pressed', String(groupId === item.series.id));
+    }
+  }
+
+  actionsEl.hidden = !showInspect && !showTouchFree;
+  positionAngleHud();
 }
 
+scrubberEl.addEventListener('pointerdown', (event) => {
+  if (!poseSession || !event.isPrimary || event.button !== 0) return;
+  event.stopPropagation();
+  const slot = poseSession.mesh.userData.slot;
+  scrubDrag = {
+    pointerId: event.pointerId,
+    basePose: { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q },
+    axis: poseSession.activeAxis,
+    startX: event.clientX,
+    lastX: event.clientX,
+    lastY: event.clientY,
+    currentQuat: quatFromTuple(slot.q),
+    moved: false,
+  };
+  scrubberEl.setPointerCapture(event.pointerId);
+});
+
+scrubberEl.addEventListener('pointermove', (event) => {
+  if (!scrubDrag || scrubDrag.pointerId !== event.pointerId || !poseSession) return;
+  if (scrubDrag.axis !== null) {
+    const dxTotal = event.clientX - scrubDrag.startX;
+    if (Math.abs(dxTotal) > 2) scrubDrag.moved = true;
+    const deltaRad = THREE.MathUtils.degToRad(dxTotal * 1.25);
+    const rawQ = rotateWorldAxis(scrubDrag.basePose.q, scrubDrag.axis, deltaRad);
+    applySessionPreview(scrubDrag.basePose, rawQ, scrubDrag.axis, { snap: poseSession.snap && !shiftHeld });
+  } else {
+    const dx = event.clientX - scrubDrag.lastX;
+    const dy = event.clientY - scrubDrag.lastY;
+    scrubDrag.lastX = event.clientX;
+    scrubDrag.lastY = event.clientY;
+    if (dx !== 0 || dy !== 0) {
+      scrubDrag.moved = true;
+      const dq = trackballDelta(dx, dy, camera, 0.01);
+      scrubDrag.currentQuat.premultiply(dq).normalize();
+      applySessionPreview(scrubDrag.basePose, tupleFromQuat(scrubDrag.currentQuat), null, {
+        snap: poseSession.snap && !shiftHeld,
+      });
+    }
+  }
+});
+
+function endScrubDrag(commit) {
+  if (!scrubDrag) return;
+  const { moved, axis } = scrubDrag;
+  scrubDrag = null;
+  if (!poseSession) return;
+  const preview = poseSession.preview;
+  const slot = poseSession.mesh.userData.slot;
+  poseSession.preview = null;
+  gizmo.setAngleArc(null, 0, 0, false);
+  if (commit && moved && preview) {
+    poseSession.mesh.userData.eased = true;
+    moveBook(slot, preview);
+    const updated = books.get(poseSession.key)?.userData.slot;
+    if (updated) {
+      gizmo.sync(updated.position, gizmoRadiusFor(updated), { activeAxis: null, blocked: false });
+      updateAngleStripReadout(updated.q);
+    }
+    if (preview.blocked || preview.willTip) flashAngleHud(axis, preview.q, preview);
+    else hideAngleHud();
+  } else {
+    layBadge(poseSession.mesh, slot.look, slot.q);
+    gizmo.sync(slot.position, gizmoRadiusFor(slot), { activeAxis: null, blocked: false });
+    updateAngleStripReadout(slot.q);
+    hideAngleHud();
+  }
+}
+
+scrubberEl.addEventListener('pointerup', (event) => {
+  if (scrubDrag && scrubDrag.pointerId === event.pointerId) endScrubDrag(true);
+});
+scrubberEl.addEventListener('pointercancel', (event) => {
+  if (scrubDrag && scrubDrag.pointerId === event.pointerId) endScrubDrag(false);
+});
+
 actionsEl.addEventListener('click', (event) => {
-  const action = ACTIONS.find((item) => item.id === event.target.closest('button')?.dataset.action);
-  const item = action && actionTarget && targetItem(actionTarget);
+  const btn = event.target.closest('button');
+  if (!btn) return;
+  const act = btn.dataset.action;
+
+  if (act === 'done') {
+    endActions();
+    return;
+  }
+  if (act === 'angle-axis' && poseSession) {
+    poseSession.activeAxis = btn.dataset.axis === 'free' ? null : Number(btn.dataset.axis);
+    renderActions();
+    return;
+  }
+  if (act === 'angle-snap' && poseSession) {
+    poseSession.snap = !poseSession.snap;
+    renderActions();
+    return;
+  }
+  if (act === 'angle-minus90' && poseSession) {
+    stepPoseSession(-90);
+    return;
+  }
+  if (act === 'angle-plus90' && poseSession) {
+    stepPoseSession(90);
+    return;
+  }
+  if (act === 'angle-stand' && poseSession) {
+    standUp(poseSession.mesh.userData.slot);
+    renderActions();
+    return;
+  }
+
+  if (act.startsWith('inspect-')) {
+    setInspectPreset(act.slice(8));
+    return;
+  }
+  if (act === 'keep-angle') {
+    keepInspectAngle();
+    return;
+  }
+
+  const item = actionTarget && targetItem(actionTarget);
   if (!item) return;
-  if (action.id !== 'done') inspectedKey = null; // put the cover away before the book moves
-  action.run(item, action, actionTarget.kind);
+  if (act === 'open-angle' && actionTarget.kind === 'book') {
+    openPoseSession(item);
+    return;
+  }
+  if (inspectedKey) closeInspect();
+  if (act === 'stand' && actionTarget.kind === 'book') standUp(item);
+  else if (act === 'back') (actionTarget.kind === 'book' ? pushBook : pushFigure)(item, -DEPTH_KEY_STEP);
+  else if (act === 'forward') (actionTarget.kind === 'book' ? pushBook : pushFigure)(item, DEPTH_KEY_STEP);
+  else if (act === 'series' && actionTarget.kind === 'book') {
+    groupId = groupId === item.series.id ? null : item.series.id;
+    renderLayoutNote();
+  }
   renderActions();
 });
 
@@ -2160,7 +2434,7 @@ canvas.addEventListener(
   (event) => {
     if (figDrag) {
       event.preventDefault();
-      if (layoutMode !== 'free') return; // figures stand at the front edge in the packed layouts
+      if (layoutMode !== 'free') return;
       figDrag.moved = true;
       nudgeDepth(figDrag, event.deltaY * 0.002);
       updateFigDrag();
@@ -2169,13 +2443,15 @@ canvas.addEventListener(
     if (!drag) return;
     event.preventDefault();
     if (!drag.moved) startMoving();
-    nudgeDepth(drag, event.deltaY * 0.002); // scroll up pushes the book back
+    nudgeDepth(drag, event.deltaY * 0.002);
     updateDrag();
   },
   { passive: false },
 );
 canvas.addEventListener('pointercancel', (event) => {
   if (!ownPointer(event)) return;
+  if (gizmoDrag) endGizmoDrag(false);
+  if (inspectDrag) endInspectDrag();
   if (drag) endDrag();
   if (shelfDrag) endShelfDrag(false);
   if (figDrag) endFigDrag();
@@ -2183,6 +2459,78 @@ canvas.addEventListener('pointercancel', (event) => {
 
 canvas.addEventListener('pointermove', (event) => {
   if (!ownPointer(event)) return;
+  if (gizmoDrag) {
+    gizmoDrag.event = event;
+    shiftHeld = event.shiftKey;
+    if (gizmoDrag.handle.kind === 'ring') {
+      pointer.set((event.clientX / window.innerWidth) * 2 - 1, -(event.clientY / window.innerHeight) * 2 + 1);
+      raycaster.setFromCamera(pointer, camera);
+      const hit = ringAngleFromPointer(raycaster, gizmoDrag.center, gizmoDrag.handle.axis, camera);
+      if (hit) {
+        let step = hit.angle - gizmoDrag.lastAngle;
+        if (hit.mode === 'plane' && gizmoDrag.angleMode === 'plane') {
+          if (step > Math.PI) step -= Math.PI * 2;
+          else if (step < -Math.PI) step += Math.PI * 2;
+        } else if (hit.mode !== gizmoDrag.angleMode) {
+          step = 0;
+        }
+        gizmoDrag.lastAngle = hit.angle;
+        gizmoDrag.angleMode = hit.mode;
+        gizmoDrag.cumDelta += step;
+        if (Math.abs(gizmoDrag.cumDelta) > 0.002) gizmoDrag.moved = true;
+        const rawQ = rotateWorldAxis(gizmoDrag.basePose.q, gizmoDrag.handle.axis, gizmoDrag.cumDelta);
+        applySessionPreview(gizmoDrag.basePose, rawQ, gizmoDrag.handle.axis, {
+          snap: poseSession.snap && !shiftHeld,
+          startAngle: gizmoDrag.angleMode === 'plane' ? gizmoDrag.startAngle : 0,
+          deltaAngle: gizmoDrag.cumDelta,
+        });
+      }
+    } else {
+      const dx = event.clientX - gizmoDrag.lastX;
+      const dy = event.clientY - gizmoDrag.lastY;
+      gizmoDrag.lastX = event.clientX;
+      gizmoDrag.lastY = event.clientY;
+      if (dx !== 0 || dy !== 0) {
+        gizmoDrag.moved = true;
+        const dq = trackballDelta(dx, dy, camera);
+        gizmoDrag.currentQuat.premultiply(dq).normalize();
+        applySessionPreview(gizmoDrag.basePose, tupleFromQuat(gizmoDrag.currentQuat), null, {
+          snap: poseSession.snap && !shiftHeld,
+        });
+      }
+    }
+    return;
+  }
+  if (inspectDrag) {
+    const dx = event.clientX - inspectDrag.lastX;
+    const dy = event.clientY - inspectDrag.lastY;
+    const now = performance.now();
+    const dtMove = Math.max((now - inspectDrag.lastTime) / 1000, 1 / 240);
+    inspectDrag.lastX = event.clientX;
+    inspectDrag.lastY = event.clientY;
+    inspectDrag.lastTime = now;
+    inspectDrag.event = event;
+    if (!inspectDrag.moved && Math.hypot(event.clientX - inspectDrag.startX, event.clientY - inspectDrag.startY) > 5) {
+      inspectDrag.moved = true;
+      tooltip.hidden = true;
+      canvas.style.cursor = 'grabbing';
+    }
+    if (inspectDrag.moved && (dx !== 0 || dy !== 0)) {
+      const dq = trackballDelta(dx, dy, camera);
+      inspectQuat.premultiply(dq).normalize();
+      const wClamped = clamp(dq.w, -1, 1);
+      const angle = 2 * Math.acos(Math.abs(wClamped));
+      const sinHalf = Math.sqrt(Math.max(0, 1 - wClamped * wClamped));
+      if (angle > 1e-5 && sinHalf > 1e-6) {
+        const sign = wClamped < 0 ? -1 : 1;
+        inspectSpin.axis.set((sign * dq.x) / sinHalf, (sign * dq.y) / sinHalf, (sign * dq.z) / sinHalf).normalize();
+        const instOmega = Math.min(angle / dtMove, 14);
+        inspectSpin.omega = inspectSpin.omega * 0.4 + instOmega * 0.6;
+      }
+      layBadge(inspectDrag.mesh, inspectDrag.mesh.userData.slot.look, tupleFromQuat(inspectQuat));
+    }
+    return;
+  }
   if (shelfDrag) {
     shelfDrag.event = event;
     if (downAt && Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) > 5) shelfDrag.far = true;
@@ -2207,6 +2555,18 @@ canvas.addEventListener('pointermove', (event) => {
     if (drag.moved) updateDrag();
     return;
   }
+  if (poseSession && !event.buttons) {
+    pointer.set((event.clientX / window.innerWidth) * 2 - 1, -(event.clientY / window.innerHeight) * 2 + 1);
+    raycaster.setFromCamera(pointer, camera);
+    const handle = gizmo.pickHandle(raycaster);
+    gizmo.setHighlight(handle);
+    if (handle) {
+      hovered = null;
+      tooltip.hidden = true;
+      canvas.style.cursor = 'grab';
+      return;
+    }
+  }
   const under = event.buttons ? null : pickAny(event);
   hovered = under && under.userData.slot ? under : null;
   showTooltip(event);
@@ -2226,11 +2586,23 @@ canvas.addEventListener('pointermove', (event) => {
 canvas.addEventListener('pointerleave', () => {
   hovered = null;
   tooltip.hidden = true;
+  if (poseSession && !gizmoDrag) gizmo.setHighlight(null);
 });
 // A press that ever had a second finger with it was a gesture, not a tap.
 canvas.addEventListener('pointerdown', (event) => (downAt = event.isPrimary ? [event.clientX, event.clientY] : null));
 canvas.addEventListener('pointerup', (event) => {
   if (!event.isPrimary || !ownPointer(event)) return;
+  if (gizmoDrag) {
+    endGizmoDrag(true);
+    return;
+  }
+  if (inspectDrag) {
+    const { moved, lastTime } = inspectDrag;
+    if (performance.now() - lastTime > 90) inspectSpin.omega = 0;
+    endInspectDrag();
+    if (!moved) closeInspect();
+    return;
+  }
   if (shelfDrag) {
     const { moved } = shelfDrag;
     endShelfDrag(true);
@@ -2254,31 +2626,33 @@ canvas.addEventListener('pointerup', (event) => {
       return;
     }
   }
-  if (!downAt || Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) > 5) return; // it was a drag
+  if (!downAt || Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]) > 5) return;
   const touch = isTouchLike(event);
   const hit = pickAny(event);
   const mesh = hit?.userData.slot ? hit : null;
   clearTimeout(clickTimer);
   if (event.button === 2) {
-    // Right-click: pick the whole series, so that dragging one of its books moves all of them.
     if (!mesh) return;
     const { id } = mesh.userData.slot.series;
     groupId = groupId === id ? null : id;
-    inspectedKey = null;
+    if (inspectedKey) closeInspect();
+    if (poseSession) closePoseSession(false);
     select(groupId, { reveal: true });
     renderLayoutNote();
     return;
   }
   if (event.button !== 0) return;
   if (touch && hit?.userData.figure) {
-    inspectedKey = null;
+    if (inspectedKey) closeInspect();
+    if (poseSession) closePoseSession(false);
     groupId = null;
     renderLayoutNote();
     setTarget({ kind: 'figure', id: hit.userData.figure.id });
     return;
   }
   if (!mesh) {
-    inspectedKey = null;
+    if (inspectedKey) closeInspect();
+    if (poseSession) closePoseSession(false);
     groupId = null;
     actionTarget = null;
     select(null);
@@ -2288,17 +2662,10 @@ canvas.addEventListener('pointerup', (event) => {
   const { slot } = mesh.userData;
   if (touch) actionTarget = { kind: 'book', key: slot.key };
   const open = () => {
-    inspectedKey = inspectedKey === slot.key ? null : slot.key;
-    if (inspectedKey) {
-      useLargeCover(slot.series.id);
-      flyTo(new THREE.Vector3(slot.position.x, slot.position.y, INSPECT_Z), 3, 2.6, 5.5);
-    }
-    if (groupId !== slot.series.id) groupId = null;
-    select(slot.series.id, { reveal: true });
-    renderLayoutNote();
+    if (inspectedKey === slot.key) closeInspect();
+    else openInspect(slot);
   };
   // In free float a double-click stands the book up, so wait a moment to see if one is coming.
-  // Touch has Stand up in the action bar instead.
   if (layoutMode === 'free' && !touch) clickTimer = setTimeout(open, 230);
   else open();
 });
@@ -2309,7 +2676,8 @@ canvas.addEventListener('dblclick', (event) => {
   clearTimeout(clickTimer);
   const mesh = pick(event);
   if (!mesh) return;
-  inspectedKey = null;
+  if (inspectedKey) closeInspect();
+  if (poseSession) closePoseSession(false);
   standUp(mesh.userData.slot);
 });
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
@@ -2441,8 +2809,8 @@ const LAYOUT_NOTES = {
   efficient: (stacks) =>
     `Two rows deep, the back row raised on risers so it shows${stacks ? ', flat stacks on top of it' : ', no books lying on top of each other'}.`,
   dense: 'Two rows deep with flat stacks on top of both. Holds the most, but the back row is hidden.',
-  free: 'Drag a book or figure to any spot on any shelf or onto the top of a bookcase, and scroll, press ↑ / ↓ or hold Shift and move the pointer while dragging to push it back or pull it forward. R, T and F turn the book you are dragging or pointing at, and a double-click stands it back up. Right-click a book to pick its whole series. An upright book with nothing to lean on falls over.',
-  freeTouch: 'Drag a book or figure to any spot on any shelf or onto the top of a bookcase. Tap one for buttons that turn it, stand it back up or push it back and pull it forward, and Move whole series to pick its whole series. An upright book with nothing to lean on falls over.',
+  free: 'Drag a book or figure to any spot on any shelf or onto the top of a bookcase. While dragging, scroll, press ↑ / ↓, or hold Shift and move the pointer to push it back or pull it forward. Tap R, T or F for a quarter turn, hold them to spin smoothly, press Q or E for 15° turns, or press A for the 3D angle rings. Double-click stands a book back up, and right-click picks its whole series. An upright book with nothing to lean on falls over.',
+  freeTouch: 'Drag a book or figure to any spot on any shelf or onto the top of a bookcase. Tap a book to inspect it in 3D, or tap 360° Angle to rotate it on the shelf with the rings or angle ruler. Use Stand up, Push back, Pull forward, or Move whole series from the bar. An upright book with nothing to lean on falls over.',
 };
 const freeTools = document.getElementById('free-tools');
 const removeCaseEl = document.getElementById('remove-case');
@@ -2527,7 +2895,8 @@ document.getElementById('layout-modes').addEventListener('click', (event) => {
   if (layoutMode !== 'free') seedFrom = layoutMode;
   layoutMode = mode;
   localStorage.setItem(LAYOUT_KEY, layoutMode);
-  inspectedKey = null;
+  if (poseSession) closePoseSession(false);
+  if (inspectedKey) closeInspect();
   syncScene();
   overview(false);
 });
@@ -2571,7 +2940,8 @@ function changeDims(raw, fly = true) {
   const oldShelves = SHELVES;
   dims = next;
   deriveCase();
-  inspectedKey = null;
+  if (poseSession) closePoseSession(false);
+  if (inspectedKey) closeInspect();
   const cases = layout.cases;
   const refit = refitFigures(oldShelves);
   figures = refit.figures;
@@ -2796,16 +3166,120 @@ malFileEl.addEventListener('change', () => {
   if (file) importList('MyAnimeList', () => parseMalExport(file));
 });
 
-// Arrow up pushes the dragged thing back and arrow down pulls it forward. True when it was one.
+const HOLD_SPIN_MS = 180;
+const HOLD_SPIN_SPEED = Math.PI / 2;
+
+function updateHeldSpin(dt) {
+  if (!heldSpin) return;
+  if (performance.now() - heldSpin.startTime < HOLD_SPIN_MS) return;
+  heldSpin.spinning = true;
+  heldSpin.angle += HOLD_SPIN_SPEED * dt;
+
+  if (heldSpin.targetKind === 'drag') {
+    if (!drag) {
+      heldSpin = null;
+      hideAngleHud();
+      return;
+    }
+    const rawQ = rotateWorldAxis(heldSpin.originQ, heldSpin.axis, heldSpin.angle);
+    const nextQ = shiftHeld ? rawQ : snapPoseDetent(rawQ, heldSpin.axis);
+    const before = drag.q;
+    drag.q = nextQ;
+    if (updateDrag()) {
+      layBadge(drag.mesh, drag.slot.look, drag.q);
+      showAngleHud(heldSpin.axis, drag.q, { blocked: false, willTip: false });
+    } else {
+      drag.q = before;
+      showAngleHud(heldSpin.axis, drag.q, { blocked: true, stoppedBy: 'neighbour', willTip: false });
+    }
+    return;
+  }
+
+  const mesh = books.get(heldSpin.slot.key);
+  if (!mesh || layoutMode !== 'free') {
+    heldSpin = null;
+    hideAngleHud();
+    return;
+  }
+  const slot = mesh.userData.slot;
+  const rawQ = rotateWorldAxis(heldSpin.originPose.q, heldSpin.axis, heldSpin.angle);
+  const nextQ = shiftHeld ? rawQ : snapPoseDetent(rawQ, heldSpin.axis);
+  const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
+  const res = physics.fitRotation(slot.shelf, others, slot.look, heldSpin.originPose, nextQ);
+  const pos = worldPosForSpot(slot.shelf, res.x, res.y, res.z);
+  heldSpin.preview = { ...res, shelf: slot.shelf, position: pos };
+  layBadge(mesh, slot.look, res.q);
+  showAngleHud(heldSpin.axis, res.q, res);
+  if (poseSession && poseSession.key === slot.key) {
+    gizmo.sync(pos, gizmoRadiusFor(slot), { activeAxis: heldSpin.axis, blocked: res.blocked });
+    updateAngleStripReadout(res.q);
+  }
+}
+
+function finishHeldSpin(commit) {
+  if (!heldSpin) return;
+  const spin = heldSpin;
+  heldSpin = null;
+
+  if (!spin.spinning) {
+    if (!commit) return;
+    if (spin.targetKind === 'drag' && drag) {
+      const before = drag.q;
+      drag.q = quarterTurn(before, spin.axis);
+      if (updateDrag()) layBadge(drag.mesh, drag.slot.look, drag.q);
+      else drag.q = before;
+    } else if (spin.targetKind === 'shelf') {
+      const slot = books.get(spin.slot.key)?.userData.slot;
+      if (slot) turnInPlace(slot, spin.axis);
+    }
+    return;
+  }
+
+  if (spin.targetKind === 'shelf') {
+    const mesh = books.get(spin.slot.key);
+    const slot = mesh?.userData.slot;
+    if (commit && slot && spin.preview) {
+      mesh.userData.eased = true;
+      moveBook(slot, spin.preview);
+      const updated = books.get(spin.slot.key)?.userData.slot;
+      if (poseSession && poseSession.key === spin.slot.key && updated) {
+        gizmo.sync(updated.position, gizmoRadiusFor(updated), { activeAxis: null, blocked: false });
+        updateAngleStripReadout(updated.q);
+      }
+      if (spin.preview.blocked || spin.preview.willTip) flashAngleHud(spin.axis, spin.preview.q, spin.preview);
+      else hideAngleHud();
+    } else {
+      if (mesh && slot) layBadge(mesh, slot.look, slot.q);
+      if (poseSession && poseSession.key === spin.slot.key && slot) {
+        gizmo.sync(slot.position, gizmoRadiusFor(slot), { activeAxis: null, blocked: false });
+        updateAngleStripReadout(slot.q);
+      }
+      hideAngleHud();
+    }
+  } else {
+    hideAngleHud();
+  }
+}
+
 function depthKey(event, d) {
-  const dz = actionFor(event.key)?.dz;
+  const dz = KEY_DEPTH[event.key];
   if (!dz) return false;
   event.preventDefault();
   nudgeDepth(d, dz);
   return true;
 }
 
+window.addEventListener('blur', () => {
+  shiftHeld = false;
+  if (heldSpin) finishHeldSpin(false);
+});
+
 window.addEventListener('keyup', (event) => {
+  const lower = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (heldSpin && lower === heldSpin.keyChar) {
+    finishHeldSpin(true);
+    return;
+  }
   if (event.key !== 'Shift') return;
   shiftHeld = false;
   if (figDrag?.moved && layoutMode === 'free') updateFigDrag();
@@ -2814,16 +3288,22 @@ window.addEventListener('keyup', (event) => {
 
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Shift') shiftHeld = true;
-  if (event.metaKey || event.ctrlKey || event.altKey) return; // leave browser shortcuts alone
-  if (event.target.closest('input, textarea')) return;
-  // Quarter turns in free float: R rolls the book, T turns it to face another way, F tips it over.
-  const { axis } = actionFor(event.key) ?? {};
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target.closest('input, textarea, select')) return;
+
+  const lower = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  const turnAxis = KEY_TURNS[lower];
+
+  if (gizmoDrag) {
+    if (event.key === 'Escape') endGizmoDrag(false);
+    return;
+  }
   if (shelfDrag) {
-    if (event.key === 'Escape') endShelfDrag(false); // put the board back where it was
+    if (event.key === 'Escape') endShelfDrag(false);
     return;
   }
   if (figDrag) {
-    if (event.key === 'Escape') endFigDrag(); // put the figure back where it was
+    if (event.key === 'Escape') endFigDrag();
     else if (layoutMode === 'free') {
       if (depthKey(event, figDrag)) figDrag.moved = true;
       if (figDrag.moved && (event.key === 'Shift' || event.key.startsWith('Arrow'))) updateFigDrag();
@@ -2831,26 +3311,111 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (drag) {
-    if (event.key === 'Escape') endDrag(); // put the book back where it was
+    if (event.key === 'Escape') endDrag();
     else if (depthKey(event, drag)) {
       if (!drag.moved) startMoving();
       updateDrag();
     } else if (event.key === 'Shift' && drag.moved) updateDrag();
-    if (axis !== undefined) {
+    else if (lower === 'q' || lower === 'e') {
       if (!drag.moved) startMoving();
-      const before = drag.o;
-      drag.o = TURNS[before][axis];
-      if (updateDrag()) layBadge(drag.mesh, drag.slot.look, drag.o);
-      else drag.o = before; // no room to turn it here
+      const before = drag.q;
+      drag.q = rotateWorldAxis(before, 1, THREE.MathUtils.degToRad(lower === 'q' ? -15 : 15));
+      if (updateDrag()) {
+        layBadge(drag.mesh, drag.slot.look, drag.q);
+        flashAngleHud(1, drag.q, { blocked: false, willTip: false });
+      } else {
+        drag.q = before;
+        flashAngleHud(1, drag.q, { blocked: true, stoppedBy: 'neighbour', willTip: false });
+      }
+    } else if (turnAxis !== undefined) {
+      if (event.repeat || heldSpin) return;
+      if (!drag.moved) startMoving();
+      heldSpin = {
+        keyChar: lower,
+        axis: turnAxis,
+        targetKind: 'drag',
+        slot: drag.slot,
+        mesh: drag.mesh,
+        originQ: drag.q,
+        startTime: performance.now(),
+        spinning: false,
+        angle: 0,
+        preview: null,
+      };
     }
     return;
   }
-  if (axis !== undefined && layoutMode === 'free' && hovered) {
-    turnInPlace(hovered.userData.slot, axis); // the book under the pointer, where it stands
-    return;
+
+  if (inspectedKey) {
+    const step15 = THREE.MathUtils.degToRad(15);
+    if (event.key === 'Escape') {
+      closeInspect();
+      return;
+    }
+    if (event.key === 'ArrowLeft') { event.preventDefault(); rotateInspectStep(1, -step15); return; }
+    if (event.key === 'ArrowRight') { event.preventDefault(); rotateInspectStep(1, step15); return; }
+    if (event.key === 'ArrowUp') { event.preventDefault(); rotateInspectStep(0, -step15); return; }
+    if (event.key === 'ArrowDown') { event.preventDefault(); rotateInspectStep(0, step15); return; }
+    if (lower === 'q') { rotateInspectStep(2, -step15); return; }
+    if (lower === 'e') { rotateInspectStep(2, step15); return; }
+    if (turnAxis !== undefined) { rotateInspectStep(turnAxis, Math.PI / 2); return; }
+    if (event.key === '1') { setInspectPreset('front'); return; }
+    if (event.key === '2') { setInspectPreset('spine'); return; }
+    if (event.key === '3') { setInspectPreset('back'); return; }
+    if (event.key === '4') { setInspectPreset('top'); return; }
+    if (event.key === '0') { setInspectPreset('reset'); return; }
   }
+
+  if (layoutMode === 'free') {
+    if (lower === 'a' && !event.repeat) {
+      if (poseSession) {
+        if (hovered && hovered.userData.slot.key !== poseSession.key) openPoseSession(hovered.userData.slot);
+        else closePoseSession(false);
+      } else if (hovered) {
+        openPoseSession(hovered.userData.slot);
+      }
+      return;
+    }
+    if (poseSession && event.key === '0') {
+      standUp(poseSession.mesh.userData.slot);
+      renderActions();
+      return;
+    }
+    if ((lower === 'q' || lower === 'e') && (poseSession || hovered)) {
+      const targetMesh = poseSession?.mesh ?? hovered;
+      nudgeYawInPlace(targetMesh.userData.slot, lower === 'q' ? -15 : 15);
+      return;
+    }
+    if (turnAxis !== undefined && (poseSession || hovered)) {
+      if (event.repeat || heldSpin) return;
+      const targetMesh = poseSession?.mesh ?? hovered;
+      const slot = targetMesh.userData.slot;
+      heldSpin = {
+        keyChar: lower,
+        axis: turnAxis,
+        targetKind: 'shelf',
+        slot,
+        mesh: targetMesh,
+        originPose: { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q },
+        startTime: performance.now(),
+        spinning: false,
+        angle: 0,
+        preview: null,
+      };
+      return;
+    }
+  }
+
   if (event.key === 'Escape') {
-    inspectedKey = null;
+    if (heldSpin) {
+      finishHeldSpin(false);
+      return;
+    }
+    if (poseSession) {
+      closePoseSession(true);
+      return;
+    }
+    if (inspectedKey) closeInspect();
     groupId = null;
     actionTarget = null;
     select(null);
@@ -2867,8 +3432,8 @@ window.addEventListener('keydown', (event) => {
 
 const clock = new THREE.Clock();
 const goal = new THREE.Vector3();
-// A pulled-out book is turned so its front cover (+x face) faces the room.
-const COVER_OUT = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.PI / 2);
+const _targetQuat = new THREE.Quaternion();
+const _spinStep = new THREE.Quaternion();
 
 const GRAVITY = 60; // units per second squared; a unit is 10 cm
 const BOUNCE = 0.25; // how much speed a landing keeps
@@ -2896,9 +3461,6 @@ function dropTo(mesh, goalY, dt, ease) {
   mesh.userData.vy = vy;
 }
 
-// Turn a book to its orientation. A book falling over starts slowly and speeds up so it slams
-// down. One that was in the hand or pulled out to show its cover eases as before, until it is
-// back where it belongs.
 function turnTo(mesh, target, easing, dt, ease) {
   const data = mesh.userData;
   if (easing) data.eased = true;
@@ -2923,36 +3485,79 @@ function turnTo(mesh, target, easing, dt, ease) {
 function tick() {
   const dt = Math.min(clock.getDelta(), 0.1);
   const ease = 1 - Math.exp(-dt * 10);
+  const fastFollow = 1 - Math.exp(-dt * 30);
+
+  if (heldSpin) updateHeldSpin(dt);
+
+  if (inspectedKey && !inspectDrag) {
+    const inspMesh = books.get(inspectedKey);
+    if (inspectTargetQuat) {
+      inspectQuat.slerp(inspectTargetQuat, ease);
+      if (inspectQuat.angleTo(inspectTargetQuat) < 0.004) {
+        inspectQuat.copy(inspectTargetQuat);
+        inspectTargetQuat = null;
+      }
+      if (inspMesh) layBadge(inspMesh, inspMesh.userData.slot.look, tupleFromQuat(inspectQuat));
+    } else if (inspectSpin.omega > 1e-4) {
+      _spinStep.setFromAxisAngle(inspectSpin.axis, inspectSpin.omega * dt);
+      inspectQuat.premultiply(_spinStep).normalize();
+      inspectSpin.omega *= Math.exp(-8 * dt);
+      if (inspectSpin.omega < 1e-3) inspectSpin.omega = 0;
+      if (inspMesh) layBadge(inspMesh, inspMesh.userData.slot.look, tupleFromQuat(inspectQuat));
+    }
+  }
+
+  const activePreview =
+    (poseSession?.preview && { key: poseSession.key, spot: poseSession.preview }) ||
+    (heldSpin?.targetKind === 'shelf' && heldSpin.preview && { key: heldSpin.slot.key, spot: heldSpin.preview }) ||
+    null;
 
   for (const mesh of bookGroup.children) {
     const { slot } = mesh.userData;
     const held = drag && drag.mesh === mesh && drag.moved && drag.spot ? drag.spot : null;
-    goal.copy(held ? held.position : slot.position);
-    const pushed = drag && drag.moved && drag.spot && drag.spot.pushed?.[slot.key]; // shoved aside by the book in hand
+    const previewing = !held && activePreview && activePreview.key === slot.key ? activePreview.spot : null;
+    goal.copy(held ? held.position : previewing ? previewing.position : slot.position);
+
+    const pushed =
+      (drag && drag.moved && drag.spot && drag.spot.pushed?.[slot.key]) ||
+      (activePreview && activePreview.spot.pushed?.[slot.key]);
     if (pushed) goal.x += pushed.x - slot.x;
+
     const inspected = slot.key === inspectedKey;
+    const posed = Boolean(poseSession && poseSession.key === slot.key);
     if (held) {
-      goal.z += 0.1; // lifted a little towards you while it is in your hand
-      goal.y += HOVER; // and hovering, so letting go drops it into place
-    } else if (inspected) goal.z = INSPECT_Z;
-    else if (!slot.pullable) {
-      // Back-row books stay put: the front row is in the way.
-    } else if (mesh === hovered) goal.z += 0.45;
-    else if (slot.series.id === selectedId) goal.z += 0.2;
-    const follow = held ? 1 - Math.exp(-dt * 30) : ease;
+      goal.z += 0.1;
+      goal.y += HOVER;
+    } else if (inspected) {
+      goal.z = INSPECT_Z;
+    } else if (!previewing && !posed && slot.pullable) {
+      if (mesh === hovered) goal.z += 0.45;
+      else if (slot.series.id === selectedId) goal.z += 0.2;
+    }
+
+    const follow = held || previewing ? fastFollow : ease;
     mesh.position.x += (goal.x - mesh.position.x) * follow;
     mesh.position.z += (goal.z - mesh.position.z) * follow;
-    if (held) {
+    if (held || previewing) {
       mesh.userData.vy = 0;
       mesh.position.y += (goal.y - mesh.position.y) * follow;
-    } else dropTo(mesh, goal.y, dt, ease);
-    // Turn the pulled-out book so its front cover (+x face) faces the room.
-    turnTo(mesh, inspected && !held ? COVER_OUT : ORIENT[held ? held.o : slot.o].quat, held || inspected, dt, ease);
+    } else {
+      dropTo(mesh, goal.y, dt, ease);
+    }
+
+    const easingTurn = Boolean(held || inspected || previewing || posed);
+    const turnEase = (inspectDrag && inspected) || held || previewing ? fastFollow : ease;
+    if (inspected && !held) {
+      _targetQuat.copy(inspectQuat);
+    } else {
+      quatFromTuple(held ? held.q : previewing ? previewing.q : slot.q, _targetQuat);
+    }
+    turnTo(mesh, _targetQuat, easingTurn, dt, turnEase);
   }
 
   for (const group of figureGroup.children) {
     const held = figDrag && figDrag.group === group && figDrag.moved && figDrag.spot;
-    group.position.lerp(held ? figDrag.spot.position : group.userData.position, held ? 1 - Math.exp(-dt * 30) : ease);
+    group.position.lerp(held ? figDrag.spot.position : group.userData.position, held ? fastFollow : ease);
   }
 
   if (cameraGoal) {
@@ -2982,33 +3587,93 @@ window.__shelf = {
   books,
   layoutFor: (mode) => computeLayout(series, mode),
   get free() { return free; },
-  // Where book `key` would rest if dropped at x, z on a shelf (null when it does not fit). With
-  // `drag`, the way a drag resolves it: magnet, wedging between neighbours, lying across the tops.
-  // A negative shelf is the top of a bookcase.
-  // The spot a drag asking for depth `wantZ` resolves to: the nearest depth where the book fits.
-  resolveDepth: (key, shelf, x, wantZ, o = 0) => {
+  resolveDepth: (key, shelf, x, wantZ, rot = 0) => {
     const look = lookById.get(seriesIdOf(key));
-    return look ? resolveDepth(shelf, bodiesIn(free.books, shelf, key), look, x, wantZ, o) : null;
+    return look ? physics.resolveDepth(shelf, physics.bodiesIn(free.books, shelf, key), look, x, wantZ, coercePose(rot)) : null;
   },
-  dropSpot: (key, shelf, x, z, o = 0, drag = false) => {
-    const bodies = bodiesIn(free.books, shelf, key);
+  dropSpot: (key, shelf, x, z, rot = 0, drag = false) => {
     const look = lookById.get(seriesIdOf(key));
-    return drag ? placeSpot(shelf, bodies, look, x, z, o) : dropSpot(shelf, bodies, look, x, z, o);
+    if (!look) return null;
+    const bodies = physics.bodiesIn(free.books, shelf, key);
+    const q = coercePose(rot);
+    return drag ? physics.placeSpot(shelf, bodies, look, x, z, q) : physics.dropSpot(shelf, bodies, look, x, z, q);
   },
-  moveBook: (key, shelf, x, z, o = 0) => {
+  moveBook: (key, shelf, x, z, rot = 0) => {
     const slot = layout.slots.find((item) => item.key === key);
-    const spot = slot && window.__shelf.dropSpot(key, shelf, x, z, o);
+    const spot = slot && window.__shelf.dropSpot(key, shelf, x, z, rot);
     if (spot) moveBook(slot, { ...spot, shelf });
     return spot;
   },
   camera,
-  // Drop book `key` at x, z on a shelf the way a drag would, moving its series along when the
-  // keep-together option or a right-click pick says so.
-  dropBook: (key, shelf, x, z, o = 0) => {
+  dropBook: (key, shelf, x, z, rot = 0) => {
     const slot = layout.slots.find((item) => item.key === key);
-    const spot = slot && placeSpot(shelf, bodiesIn(free.books, shelf, key), slot.look, x, z, o);
+    const spot = slot && physics.placeSpot(shelf, physics.bodiesIn(free.books, shelf, key), slot.look, x, z, coercePose(rot));
     if (spot) dropBook(slot, { ...spot, shelf });
     return spot;
+  },
+  rotateBook: (key, rot, opts = {}) => {
+    const slot = layout.slots.find((item) => item.key === key);
+    if (!slot) return null;
+    const targetQ = coercePose(rot);
+    const res = physics.fitRotation(
+      slot.shelf,
+      physics.bodiesIn(free.books, slot.shelf, slot.key),
+      slot.look,
+      { shelf: slot.shelf, x: slot.x, y: slot.y, z: slot.z, q: slot.q },
+      targetQ,
+      opts,
+    );
+    if (opts.commit !== false) {
+      const mesh = books.get(key);
+      if (mesh) mesh.userData.eased = true;
+      moveBook(slot, { ...res, shelf: slot.shelf });
+    }
+    return res;
+  },
+  poseOf: (key) => {
+    const slot = layout.slots.find((item) => item.key === key);
+    if (!slot) return null;
+    return {
+      q: slot.q,
+      euler: poseToEuler(slot.q),
+      cardinal: isCardinal(slot.q),
+      shelf: slot.shelf,
+      x: slot.x,
+      y: slot.y,
+      z: slot.z,
+    };
+  },
+  poseFromEuler,
+  poseToEuler,
+  inspect: (key, rot) => {
+    if (!key) {
+      closeInspect();
+      return null;
+    }
+    const slot = layout.slots.find((item) => item.key === key);
+    if (!slot) return null;
+    openInspect(slot);
+    if (rot !== undefined) {
+      quatFromTuple(coercePose(rot), inspectQuat);
+      const mesh = books.get(key);
+      if (mesh) layBadge(mesh, slot.look, tupleFromQuat(inspectQuat));
+    }
+    return tupleFromQuat(inspectQuat);
+  },
+  openGizmo: (key) => {
+    const slot = layout.slots.find((item) => item.key === key);
+    if (!slot || layoutMode !== 'free') return false;
+    openPoseSession(slot);
+    return true;
+  },
+  closeGizmo: () => closePoseSession(false),
+  obbCollides: (keyA, keyB) => {
+    const a = layout.slots.find((item) => item.key === keyA);
+    const b = layout.slots.find((item) => item.key === keyB);
+    if (!a || !b || a.shelf !== b.shelf) return false;
+    const obbA = makeOBB(a.key, a.shelf, a.x, a.y, a.z, a.q, [a.look.thickness / 2, a.look.height / 2, BOOK_D / 2]);
+    const obbB = makeOBB(b.key, b.shelf, b.x, b.y, b.z, b.q, [b.look.thickness / 2, b.look.height / 2, BOOK_D / 2]);
+    return obbIntersects(obbA, obbB);
   },
   standUp: (key) => standUp(layout.slots.find((item) => item.key === key)),
   pickSeries: (id) => { groupId = id; },
@@ -3025,14 +3690,12 @@ window.__shelf = {
   setDims: (raw) => changeDims(raw),
   turns: TURNS,
   get limits() { return { SHELF_W, CASE_W, CASE_H, TOP_CLEAR, BOOK_D, CASE_D, BOOK_Z, SHELVES, TWO_DEEP, clears: ROW_CLEAR, floors: ROW_FLOOR }; },
-  // Books resting on others with their centre past what holds them up, per shelf.
   overhung: () => {
     const shelves = new Set(Object.values(free.books).map((p) => p.shelf));
-    return [...shelves].flatMap((shelf) => overhung(bodiesIn(free.books, shelf)).map((f) => f.body.key));
+    return [...shelves].flatMap((shelf) => physics.overhung(physics.bodiesIn(free.books, shelf)).map((f) => f.body.key));
   },
-  // Books in free float that nothing holds up, per shelf.
   unstable: () => {
     const shelves = new Set(Object.values(free.books).map((p) => p.shelf));
-    return [...shelves].flatMap((shelf) => unstable(bodiesIn(free.books, shelf), surface(shelf)).map((f) => f.body.key));
+    return [...shelves].flatMap((shelf) => physics.unstable(physics.bodiesIn(free.books, shelf), surface(shelf)).map((f) => f.body.key));
   },
 };

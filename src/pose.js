@@ -27,7 +27,6 @@ export function canonicalizeQ(qx, qy, qz, qw) {
   let z = qz / len;
   let w = qw / len;
 
-  // Epsilon-safe hemisphere tie-break keeps 180° rotations invariant to float noise in w.
   const first = [w, x, y, z].find((c) => Math.abs(c) > HEMISPHERE_EPS);
   if (first !== undefined && first < 0) {
     x = -x;

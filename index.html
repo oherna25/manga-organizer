@@ -24,8 +24,8 @@
           <button type="button" data-act="inc" aria-label="Add a volume">+</button>
         </div>
         <p id="sheet-hint">
-          <span class="for-touch">Drag to orbit · pinch to zoom · tap a book to see its cover</span>
-          <span class="for-mouse">Drag to orbit · scroll to zoom · click a book to see its cover</span>
+          <span class="for-touch">Drag to orbit · pinch to zoom · tap a book to inspect it in 3D</span>
+          <span class="for-mouse">Drag to orbit · scroll to zoom · click a book to inspect it in 3D</span>
         </p>
       </div>
 
@@ -114,10 +114,11 @@
     </aside>
 
     <div id="tooltip" hidden></div>
-    <div id="book-actions" role="toolbar" aria-label="Move the book or figure you tapped" hidden></div>
+    <div id="angle-hud" role="status" aria-live="polite" hidden></div>
+    <div id="book-actions" role="toolbar" aria-label="Book and figure controls" hidden></div>
     <div id="hint">
-      <span class="for-mouse">Drag to orbit · right-drag to pan · scroll to zoom · drag a shelf board to move it · click a book to see its cover · <kbd>+</kbd>/<kbd>−</kbd> add or remove a volume</span>
-      <span class="for-touch">Drag to orbit · pinch to zoom · drag with two fingers to pan · drag a shelf board to move it · tap a book to see its cover</span>
+      <span class="for-mouse">Drag to orbit · right-drag to pan · scroll to zoom · drag a shelf board to move it · click a book to inspect in 3D · <kbd>+</kbd>/<kbd>−</kbd> add or remove a volume</span>
+      <span class="for-touch">Drag to orbit · pinch to zoom · drag with two fingers to pan · drag a shelf board to move it · tap a book to inspect in 3D</span>
     </div>
 
     <script type="module" src="/src/main.js"></script>

@@ -104,7 +104,6 @@ export function obbAxisSlab(moving, stat, axis, eps = 1e-4) {
     (axis === 2 ? 0 : moving.z) - stat.z,
   ];
 
-  // Track the shrunk interval to reject grazing touches, while returning the exact contact slab.
   let epsLo = -Infinity;
   let epsHi = Infinity;
   let exactLo = -Infinity;

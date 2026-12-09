@@ -221,7 +221,6 @@ test('createRotateGizmo lifecycle: show, touch sizing, pickHandle priority, sync
   const rcZRing = new THREE.Raycaster(new THREE.Vector3(diag, diag, 5), new THREE.Vector3(0, 0, -1));
   assert.deepEqual(gizmo.pickHandle(rcZRing), { kind: 'ring', axis: 2 });
 
-  // Diagonal r = 0.918 misses X/Y rings while intersecting the closer 0.92 sphere before the Z torus at z = 0.
   const overlapXY = 0.918 * diag;
   const rcOverlap = new THREE.Raycaster(
     new THREE.Vector3(overlapXY, overlapXY, 5),
