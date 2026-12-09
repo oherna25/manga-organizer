@@ -10,10 +10,14 @@ bookcase you can orbit around, with real cover art, and you can add or remove bo
 - **Shows the whole collection in 3D.** Each series gets its own spine, drawn from its cover art.
 - **Add and remove books.** Use `+` / `−` on a series to change its volume count, `✕` to remove the
   series, or the form at the top to add a new one. Undo reverses any change.
-- **Shows the cover.** Click a book and it slides out and turns to face you.
+- **Inspects books in 3D.** Click or tap a book to pull it out and turn it to face you. Drag the
+  pulled-out book to spin it 360 degrees on all three axes, or use the bar to snap to **Front**,
+  **Spine**, **Back**, **Top**, or **Reset**. In free float, **Keep angle** places the book back on
+  the shelf at that angle.
 - **Finds a series.** Search by title or author, then click the row and the camera flies to it.
 - **Works on phones.** On a narrow screen the panel is a sheet at the bottom. Tap its handle to
-  open or close it. Tapping a book in free float shows buttons for what the keys do on a computer.
+  open or close it. Tapping a book in free float shows buttons for **360° Angle** (with 3D rings
+  and a touch angle ruler), **Stand up**, depth controls, and **Move whole series**.
 - **Displays figures.** Open **Figures** to add one by name and size, then drag it to any shelf
   or onto the top of a bookcase.
   Figures stand in front of the books: a book can sit behind a figure, never in front of one.
@@ -44,7 +48,7 @@ bookcase you can orbit around, with real cover art, and you can add or remove bo
   | Single rows | One row of upright books per shelf |
   | Efficient | Two rows deep, the back row raised on risers so it stays visible, flat stacks on top of it unless you untick **Stack books flat on top** |
   | Dense | Two rows deep with flat stacks on top of both rows; holds the most, but hides the back row |
-  | Free float | Wherever you drag them: any shelf or the top of any bookcase, any spot along it, front to back, turned any way up |
+  | Free float | Wherever you drag them: any shelf or the top of any bookcase, any spot along it, front to back, rotated to any 3D angle |
 
   Free float starts from the layout you were in. A book you drop rests on the shelf or on whatever
   is under it, and books left without support fall into place. Dropped into a full row, a book
@@ -65,9 +69,14 @@ bookcase you can orbit around, with real cover art, and you can add or remove bo
   fits, and full spots never stop it moving further. When both rows of a shelf are full, the
   nearest fit at the back can be lying flat across the back row.
 
-  Books can be turned in quarter turns to any of the 24 ways a book can sit square on a shelf, for
-  example cover out or lying on its back. When the bookcase changes size, books that still fit stay where you put them and the rest are moved
-  to the first free gap.
+  Books can rotate 360 degrees on all three axes. Tap `R`, `T`, or `F` for a 90-degree turn, or
+  hold any of them to spin smoothly. Press `Q` or `E` for 15-degree yaw turns, or press `A` (or tap
+  **360° Angle** on touch) to open the 3D angle rings, center trackball, and precision angle ruler.
+  Rotation stops automatically against walls, shelf boards, figures, and neighbouring books, with
+  magnetic 15-degree detents (hold `Shift` or toggle **Snap** for 1-degree precision). Angled books
+  hold their pose, while upright square-aligned books still tip over when unsupported. When the
+  bookcase changes size, books that still fit stay where you put them and the rest move to the first
+  free gap.
 
   To move a whole series at once, right-click one of its books and then drag any of them: the
   volumes line up in order from where you drop. **Keep a series together** does this on its own
@@ -132,13 +141,13 @@ To stop the app, press `Ctrl+C` in the terminal.
 | Orbit | Drag | Drag with one finger |
 | Pan | Right-drag | Drag with two fingers |
 | Zoom | Scroll | Pinch |
-| See a book's cover | Click the book (click again or press `Esc` to put it back) | Tap the book (tap it again to put it back) |
+| Inspect a book in 3D | Click the book to pull it out, drag it to spin 360°, use arrows or `Q`/`E`/`R`/`T`/`F` or `1` to `4`/`0`, or click **Front** / **Spine** / **Back** / **Top** / **Reset** / **Keep angle**; click it again or press `Esc` to put it back | Tap the book, drag it to spin 360°, or tap **Front**, **Spine**, **Back**, **Top**, **Reset**, or **Keep angle**; tap it again or tap **Done** to put it back |
 | Add or remove a volume of the selected series | `+` / `−` | **−** / **+** in the sheet |
 | Move a shelf | Drag the shelf board up or down (`Esc` cancels) | Drag the shelf board up or down |
 | Move a figure | Drag it, also onto the top of a bookcase; in free float, scroll, hold `Shift` and move the pointer up or down, or press `↑` / `↓` while dragging to move it front to back | Drag it; in free float, tap it, then **Push back** or **Pull forward** |
 | Move a book (free float) | Drag it, also into a full row or onto the top of a bookcase; drag empty space to orbit | Drag it; drag empty space to orbit |
 | Push it back or pull it forward (free float) | Scroll, hold `Shift` and move the pointer up or down, or press `↑` / `↓` while dragging | Tap it, then **Push back** or **Pull forward** |
-| Turn a book (free float) | `R` rolls it, `T` turns it to face another way, `F` tips it over; works on the book you are dragging or pointing at | Tap it, then **Roll**, **Turn** or **Tip over** |
+| Rotate a book 360° (free float) | Tap `R` (roll), `T` (yaw), or `F` (pitch) for 90°, hold to spin smoothly, `Q` / `E` for ±15° yaw, or press `A` for the 3D angle rings and trackball (`Shift` disables 15° snap, `0` stands up, `Esc` restores) | Tap it, then **360° Angle** to drag the 3D rings, trackball, or horizontal angle ruler (**Snap** toggles 15° detents) |
 | Stand a book back up (free float) | Double-click it | Tap it, then **Stand up** |
 | Pick a whole series to move together (free float) | Right-click one of its books (again, or `Esc`, lets go) | Tap one of its books, then **Move whole series** (again, or **Done**, lets go) |
 | Cancel a move (free float) | `Esc` while dragging | Put a second finger down before the book moves, or press **Undo** after |
