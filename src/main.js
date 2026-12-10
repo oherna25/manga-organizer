@@ -2,7 +2,10 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import seed from './collection.json';
 import seedCovers from './covers.json';
+import seedMalRatings from './mal-ratings.json';
 import { fetchAniList, parseMalExport, mergeImport } from './list-import.js';
+import { normalizeOrderMode, isOrderableLayout, sortSeries } from './sort.js';
+import { fetchMalRating } from './mal-ratings.js';
 import {
   IDENTITY_Q,
   TURNS,
@@ -138,6 +141,7 @@ function apply(next, nextFree = free, nextDims = dims, nextFigures = figures) {
   renderDims();
   syncScene();
   renderFigures();
+  if (orderBy === 'mal') ensureMalRatings();
 }
 
 function changeCount(id, delta) {
@@ -662,7 +666,8 @@ function refitFigures(oldShelves) {
 function computeLayout(list, mode = 'standard') {
   figuresAtFront = mode !== 'free';
   try {
-    return layoutFor(list, mode);
+    const arranged = mode === 'standard' ? orderedSeries(list, 'standard') : list;
+    return layoutFor(arranged, mode);
   } finally {
     figuresAtFront = layoutMode !== 'free';
   }
@@ -926,6 +931,73 @@ try {
 function coverOf(s) {
   const k = titleKey(s.title);
   return seedCovers[k] || lookedUp[k] || null;
+}
+
+const ORDER_KEY = 'manga-shelf-order-v1';
+const MAL_CACHE_KEY = 'manga-shelf-mal-v1';
+let orderBy = normalizeOrderMode(localStorage.getItem(ORDER_KEY));
+let malCache = {};
+try {
+  malCache = JSON.parse(localStorage.getItem(MAL_CACHE_KEY)) || {};
+} catch {
+  malCache = {};
+}
+const malQueued = new Set();
+const malQueue = [];
+let malPending = 0;
+let malQueueRunning = false;
+
+function malScoreOf(s) {
+  const k = titleKey(s.title);
+  const entry = seedMalRatings[k] ?? malCache[k];
+  return entry && Number.isFinite(entry.score) ? entry.score : null;
+}
+
+function orderedSeries(list = series, mode = layoutMode) {
+  return isOrderableLayout(mode) ? sortSeries(list, orderBy, malScoreOf) : list;
+}
+
+async function drainMalQueue() {
+  malQueueRunning = true;
+  renderLayoutNote();
+  try {
+    while (malQueue.length) {
+      const item = malQueue.shift();
+      try {
+        const result = await fetchMalRating({ title: item.title, malId: item.malId });
+        malCache[item.key] = result ? { malId: result.malId, score: result.score } : false;
+        try {
+          localStorage.setItem(MAL_CACHE_KEY, JSON.stringify(malCache));
+        } catch {}
+        if (orderBy === 'mal' && result && Number.isFinite(result.score)) {
+          renderList();
+          if (layoutMode === 'standard') syncScene();
+        }
+      } finally {
+        malQueued.delete(item.key);
+        malPending = Math.max(0, malPending - 1);
+        renderLayoutNote();
+      }
+      if (malQueue.length) await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+  } finally {
+    malQueueRunning = false;
+    renderLayoutNote();
+  }
+}
+
+function ensureMalRatings() {
+  let added = false;
+  for (const s of series) {
+    const k = titleKey(s.title);
+    if (k in seedMalRatings || k in malCache || malQueued.has(k)) continue;
+    malQueued.add(k);
+    malQueue.push({ key: k, title: s.title, malId: coverOf(s)?.idMal ?? null });
+    malPending++;
+    added = true;
+  }
+  if (added && !malQueueRunning) drainMalQueue();
+  else if (added) renderLayoutNote();
 }
 
 async function lookupCover(title) {
@@ -2834,7 +2906,10 @@ function renderList() {
   }
 
   const query = searchEl.value.trim().toLowerCase();
-  const shown = series.filter((s) => !query || `${s.title} ${s.author}`.toLowerCase().includes(query));
+  const showMal = isOrderableLayout(layoutMode) && orderBy === 'mal';
+  const shown = orderedSeries(series, layoutMode).filter(
+    (s) => !query || `${s.title} ${s.author}`.toLowerCase().includes(query),
+  );
   const rows = shown.map((s) => {
     const li = el('li', s.id === selectedId ? 'selected' : '');
     li.dataset.id = s.id;
@@ -2849,7 +2924,12 @@ function renderList() {
       swatch.src = cover.cover;
     }
     const text = el('div', 'text');
-    text.append(el('div', 'title', s.title), el('div', 'author', s.author || '—'));
+    const baseAuthor = s.author || '—';
+    const score = showMal ? malScoreOf(s) : null;
+    const authorLine = showMal
+      ? `${baseAuthor} · ${score !== null ? `★ ${score.toFixed(2)}` : 'Unrated'}`
+      : baseAuthor;
+    text.append(el('div', 'title', s.title), el('div', 'author', authorLine));
     text.title = s.title;
     const controlsEl = el('div', 'controls');
     const dec = el('button', '', '−');
@@ -2965,6 +3045,8 @@ const freeTools = document.getElementById('free-tools');
 const removeCaseEl = document.getElementById('remove-case');
 const togetherEl = document.getElementById('together');
 const togetherSelect = document.getElementById('together-mode');
+const orderByEl = document.getElementById('order-by');
+const orderSelect = document.getElementById('order-mode');
 const stacksEl = document.getElementById('stacks');
 const stacksInput = document.getElementById('stacks-on');
 stacksInput.checked = efficientStacks;
@@ -2979,6 +3061,28 @@ togetherSelect.addEventListener('change', () => {
   keepTogether = TOGETHER_MODES.includes(togetherSelect.value) ? togetherSelect.value : 'off';
   localStorage.setItem(TOGETHER_KEY, keepTogether);
 });
+
+function setOrderBy(nextMode) {
+  orderBy = normalizeOrderMode(nextMode);
+  localStorage.setItem(ORDER_KEY, orderBy);
+  orderSelect.value = orderBy;
+  if (orderBy === 'mal') ensureMalRatings();
+  if (layoutMode === 'free') {
+    snapshot();
+    apply(series, seedFree('standard'));
+    overview(false);
+  } else if (layoutMode === 'standard') {
+    renderList();
+    syncScene();
+    overview(false);
+  } else {
+    renderList();
+    renderLayoutNote();
+  }
+}
+
+orderSelect.value = orderBy;
+orderSelect.addEventListener('change', () => setOrderBy(orderSelect.value));
 
 function renderLayoutNote() {
   for (const button of layoutButtons) {
@@ -3000,8 +3104,13 @@ function renderLayoutNote() {
     : typeof note === 'function'
       ? note(efficientStacks)
       : note;
+  if (orderBy === 'mal' && isOrderableLayout(layoutMode) && malPending > 0) {
+    layoutNoteEl.textContent += ` Fetching MyAnimeList ratings (${malPending} remaining)…`;
+  }
   freeTools.hidden = layoutMode !== 'free';
   togetherEl.hidden = layoutMode !== 'free';
+  orderByEl.hidden = !isOrderableLayout(layoutMode);
+  orderSelect.value = orderBy;
   stacksEl.hidden = layoutMode !== 'efficient';
   removeCaseEl.disabled = layout.cases < 2 || !emptyCases().length;
   renderActions();
@@ -3046,6 +3155,7 @@ document.getElementById('layout-modes').addEventListener('click', (event) => {
   localStorage.setItem(LAYOUT_KEY, layoutMode);
   if (poseSession) closePoseSession(false);
   if (inspectedKey) closeInspect();
+  renderList();
   syncScene();
   overview(false);
 });
@@ -3728,6 +3838,7 @@ renderList();
 renderDims();
 renderFigures();
 syncScene();
+if (orderBy === 'mal') ensureMalRatings();
 overview(true);
 tick();
 
@@ -3829,6 +3940,8 @@ window.__shelf = {
   standUp: (key) => standUp(layout.slots.find((item) => item.key === key)),
   pickSeries: (id) => { groupId = id; },
   setTogether: (mode) => { keepTogether = mode; },
+  get orderBy() { return orderBy; },
+  setOrderBy,
   get dims() { return dims; },
   get figures() { return figures; },
   sizes: FIGURE_SIZES,

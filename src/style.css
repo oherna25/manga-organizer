@@ -613,6 +613,7 @@ kbd {
   grid-column: 1 / -1;
 }
 
+#order-by select,
 #together select,
 #figure-form select {
   background: #2a2520;
@@ -682,6 +683,7 @@ kbd {
   color: #e58a7b;
 }
 
+#order-by,
 #together {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -691,6 +693,7 @@ kbd {
   font-size: 12px;
 }
 
+#order-by[hidden],
 #together[hidden] {
   display: none;
 }
@@ -707,6 +710,7 @@ kbd {
   display: none;
 }
 
+#order-by select,
 #together select {
   color: #f1ebe2;
 }

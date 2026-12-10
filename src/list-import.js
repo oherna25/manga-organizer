@@ -83,6 +83,7 @@ const titleOf = (media) => media.title.english || media.title.romaji;
 
 const coverOfMedia = (media) => ({
   id: media.id,
+  idMal: media.idMal ?? null,
   match: titleOf(media),
   cover: media.coverImage.large,
   coverLarge: media.coverImage.extraLarge,
