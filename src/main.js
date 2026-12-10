@@ -25,6 +25,15 @@ import {
 import { makeFigureOBB, makeOBB, obbFrontLimitZ, obbIntersects } from './obb.js';
 import { createShelfPhysics } from './shelf-physics.js';
 import {
+  INCH,
+  DEFAULT_BOOK_D,
+  BOOK_SIZE_LIMITS,
+  defaultBookInches,
+  cleanBookSize,
+  resolveBookDims,
+  formatBookSize,
+} from './book-size.js';
+import {
   createRotateGizmo,
   hitTestScreen,
   ringAngleFromPointer,
@@ -45,12 +54,20 @@ const newId = () => `s${Date.now().toString(36)}-${nextId++}`;
 function normalize(items) {
   if (!Array.isArray(items)) throw new Error('Expected a list of series');
   return items
-    .map((item) => ({
-      id: typeof item.id === 'string' ? item.id : newId(),
-      title: String(item.title ?? '').trim().replace(/\s+/g, ' '),
-      author: String(item.author ?? '').trim().replace(/\s+/g, ' '),
-      count: Math.min(MAX_COUNT, Math.max(1, Math.round(Number(item.count)) || 1)),
-    }))
+    .map((item) => {
+      const title = String(item.title ?? '').trim().replace(/\s+/g, ' ');
+      const entry = {
+        id: typeof item.id === 'string' ? item.id : newId(),
+        title,
+        author: String(item.author ?? '').trim().replace(/\s+/g, ' '),
+        count: Math.min(MAX_COUNT, Math.max(1, Math.round(Number(item.count)) || 1)),
+      };
+      if (title) {
+        const bookSize = cleanBookSize(item.bookSize, defaultBookInches(defaultLookOf({ title })));
+        if (bookSize) entry.bookSize = bookSize;
+      }
+      return entry;
+    })
     .filter((item) => item.title)
     .sort((a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }));
 }
@@ -133,6 +150,19 @@ function changeCount(id, delta) {
   );
 }
 
+function setSeriesBookSize(id, updater) {
+  const current = series.find((s) => s.id === id);
+  if (!current) return;
+  const fallback = defaultBookInches(defaultLookOf(current));
+  const prev = current.bookSize ?? { enabled: false, ...fallback };
+  const nextSize = cleanBookSize(updater(prev, fallback), fallback);
+  if (!nextSize) return;
+  const nextSeries = series.map((s) => (s.id === id ? { ...s, bookSize: nextSize } : s));
+  snapshot();
+  lookById = new Map(nextSeries.map((s) => [s.id, lookOf(s)]));
+  apply(nextSeries, layoutMode === 'free' ? refitFree(SHELVES) : free);
+}
+
 // ---------------------------------------------------------------------------
 // Shelf layout. Units: 1 = 10 cm.
 // ---------------------------------------------------------------------------
@@ -141,11 +171,10 @@ function changeCount(id, delta) {
 // 71.18 in high x 24.49 in wide x 11.57 in deep, 23.2 in between the side panels,
 // bottom shelf 0.8 in off the floor. Height, width, depth and the number of shelves can be
 // changed in the app, and each shelf board between the top and bottom ones can be moved.
-const INCH = 0.254;
 const SIDE = ((24.49 - 23.2) / 2) * INCH; // side panel thickness
 const BOARD = 0.16;
 const BASE = 0.8 * INCH;
-const BOOK_D = 1.15;
+const BOOK_D = DEFAULT_BOOK_D;
 const SERIES_GAP = 0.05;
 const MAX_BOOK_H = 1.92;
 const MAX_RISER = 0.6;
@@ -214,6 +243,10 @@ let INSPECT_Z; // where a book is held to show its cover
 
 // The front-to-back range for the centre of something `depth` deep: back panel to front edge.
 const zRange = (depth) => [-CASE_D / 2 + 0.05 + depth / 2, CASE_D / 2 - 0.15 - depth / 2];
+const frontZFor = (depth) => {
+  const [back, front] = zRange(depth);
+  return back > front ? 0 : front;
+};
 
 function deriveCase() {
   SHELVES = dims.shelves;
@@ -347,7 +380,7 @@ function hash(text) {
 }
 
 // Every series gets a stable colour and book size derived from its title.
-function lookOf(s) {
+function defaultLookOf(s) {
   const h = hash(s.title.toLowerCase());
   return {
     hue: h % 360,
@@ -356,6 +389,11 @@ function lookOf(s) {
     thickness: 0.14 + ((h >>> 19) % 6) * 0.01,
     height: 1.72 + ((h >>> 23) % 5) * 0.05,
   };
+}
+
+function lookOf(s) {
+  const base = defaultLookOf(s);
+  return { ...base, ...resolveBookDims(s.bookSize, base) };
 }
 
 const cssColor = (look) => `hsl(${look.hue} ${look.sat}% ${look.light}%)`;
@@ -379,11 +417,11 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
   const clear = clearOf(shelf);
   const spans = figureSpans(shelf); // books keep out of the front row where a figure stands
   const deepSpans = spans.filter((span) => span.deep);
-  const row = (floor, z, pullable, blocked) => {
+  const row = (floor, zOf, pullable, blocked) => {
     const placed = [];
     let x = 0;
     while (i < queue.length) {
-      const { thickness, height } = queue[i].look;
+      const { thickness, height, depth } = queue[i].look;
       if (x + thickness > SHELF_W || floor + height > clear) break;
       const figure = inSpan(blocked, x, x + thickness);
       if (figure) {
@@ -391,13 +429,13 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
         continue;
       }
       const book = queue[i++];
-      placed.push({ ...book, shelf, x: x + thickness / 2, y: floor + height / 2, z, q: IDENTITY_Q, pullable });
+      placed.push({ ...book, shelf, x: x + thickness / 2, y: floor + height / 2, z: zOf(depth), q: IDENTITY_Q, pullable });
       x += thickness;
     }
     out.push(...placed);
     return placed;
   };
-  const stacks = (under, floor, z, blocked) => {
+  const stacks = (under, floor, zOf, blocked) => {
     const count = Math.floor(SHELF_W / STACK_W);
     const margin = (SHELF_W - count * STACK_W) / 2;
     for (let n = 0; n < count && i < queue.length; n++) {
@@ -408,25 +446,27 @@ function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: f
       // A stack needs books under its whole length to rest on.
       if (!below.length || below.at(-1).x < x + STACK_W / 2 - 0.3) continue;
       let y = floor + Math.max(...below.map((book) => book.look.height));
-      while (i < queue.length && y + queue[i].look.thickness <= clear) {
+      while (i < queue.length && queue[i].look.height <= STACK_W && y + queue[i].look.thickness <= clear) {
         const book = queue[i++];
-        out.push({ ...book, shelf, x, y: y + book.look.thickness / 2, z, q: FLAT_Q, pullable: true });
+        out.push({ ...book, shelf, x, y: y + book.look.thickness / 2, z: zOf(book.look.depth), q: FLAT_Q, pullable: true });
         y += book.look.thickness;
       }
     }
   };
 
-  const front = row(0, BOOK_Z, true, spans);
+  const frontZ = (depth) => frontZFor(depth);
+  const backZ = () => BACK_Z;
+  const front = row(0, frontZ, true, spans);
   if (i >= queue.length) return i;
   if (!TWO_DEEP) {
-    if (dense) stacks(front, 0, BOOK_Z, spans);
+    if (dense) stacks(front, 0, frontZ, spans);
     return i;
   }
   const backFloor = dense ? 0 : riserFor(clear);
-  if (backFloor > 0) risers.push({ shelf, height: backFloor });
-  const back = row(backFloor, BACK_Z, false, deepSpans);
-  if (flat) stacks(back, backFloor, BACK_Z, deepSpans);
-  if (dense) stacks(front, 0, BOOK_Z, spans);
+  const back = row(backFloor, backZ, false, deepSpans);
+  if (backFloor > 0 && back.length) risers.push({ shelf, height: backFloor });
+  if (flat) stacks(back, backFloor, backZ, deepSpans);
+  if (dense) stacks(front, 0, frontZ, spans);
   return i;
 }
 
@@ -465,20 +505,32 @@ function seedFree(mode) {
   return { cases: 1, books };
 }
 
-function firstGap(books, width, height, from = 0) {
-  for (let shelf = from; ; shelf++) {
+function firstGap(books, width, height, from = 0, depth = BOOK_D) {
+  const z = frontZFor(depth);
+  const gapOn = (shelf) => {
     const surf = surface(shelf);
-    if (height > surf.clear) continue;
+    if (width > surf.width) return surf.top ? { shelf, x: surf.width / 2 } : null;
+    if (!surf.top && height > surf.clear) return null;
     const row = physics
       .bodiesIn(books, shelf)
-      .filter((body) => body.fig || Math.abs(body.z - BOOK_Z) < (body.d + BOOK_D) / 2 - 1e-4)
+      .filter((body) => body.fig || Math.abs(body.z - z) < (body.d + depth) / 2 - 1e-4)
       .sort((a, b) => a.x - a.w / 2 - (b.x - b.w / 2));
     let x = 0;
     for (const body of row) {
       if (body.x - body.w / 2 - x >= width - 1e-6) break;
       x = Math.max(x, body.x + body.w / 2);
     }
-    if (x + width <= surf.width + 1e-6) return { shelf, x: x + width / 2 };
+    return x + width <= surf.width + 1e-6 ? { shelf, x: x + width / 2 } : null;
+  };
+  if (width > SHELF_W || !ROW_CLEAR.some((c) => height <= c)) {
+    for (let c = 0; ; c++) {
+      const found = gapOn(shelfOf(c, -1));
+      if (found) return found;
+    }
+  }
+  for (let shelf = Math.max(0, from); ; shelf++) {
+    const found = gapOn(shelf);
+    if (found) return found;
   }
 }
 
@@ -525,7 +577,7 @@ function reconcileFree(seedMode) {
   const touched = new Set([...emptied, ...enforced.touched]);
   for (const { s, vol, key } of missing) {
     const look = lookById.get(s.id);
-    const { w, h } = extent(look, IDENTITY_Q, BOOK_D);
+    const { w, h, d } = extent(look, IDENTITY_Q);
     const prev = books[`${s.id}:${vol - 1}`];
     let place = null;
     if (prev && quatEqual(prev.q, IDENTITY_Q) && !surface(prev.shelf).top) {
@@ -536,8 +588,8 @@ function reconcileFree(seedMode) {
       if (spot && Math.abs(spot.x - x) < 1e-6 && Math.abs(spot.y - h / 2) < 1e-6) place = { shelf: prev.shelf, ...spot };
     }
     if (!place) {
-      const gap = firstGap(books, w, h);
-      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, q: IDENTITY_Q };
+      const gap = firstGap(books, w, h, 0, d);
+      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: frontZFor(look.depth), q: IDENTITY_Q };
     }
     books[key] = place;
     touched.add(place.shelf);
@@ -547,7 +599,7 @@ function reconcileFree(seedMode) {
 }
 
 function refitFree(oldShelves) {
-  const bottom = ([key, p]) => p.y - extent(lookById.get(seriesIdOf(key)), p.q, BOOK_D).h / 2;
+  const bottom = ([key, p]) => p.y - extent(lookById.get(seriesIdOf(key)), p.q).h / 2;
   const entries = Object.entries(free.books).filter(([key]) => lookById.has(seriesIdOf(key)));
   entries.sort((a, b) => a[1].shelf - b[1].shelf || bottom(a) - bottom(b));
   const books = {};
@@ -564,7 +616,7 @@ function refitFree(oldShelves) {
     books[key] = { shelf, ...spot };
     byShelf
       .get(shelf)
-      .push(makeOBB(key, shelf, spot.x, spot.y, spot.z, spot.q, [look.thickness / 2, look.height / 2, BOOK_D / 2]));
+      .push(makeOBB(key, shelf, spot.x, spot.y, spot.z, spot.q, [look.thickness / 2, look.height / 2, look.depth / 2]));
   }
   for (const shelf of byShelf.keys()) physics.stabilize(books, shelf);
   return { cases: free.cases, books };
@@ -580,7 +632,7 @@ function findFigureSpot(list, sizeKey) {
   for (let shelf = last; shelf < end; shelf++) order.push(shelf);
   for (let shelf = 0; shelf < last; shelf++) order.push(shelf);
   const crowded = (shelf, x) =>
-    layout.slots.some((slot) => slot.shelf === shelf && Math.abs(slot.x - x) < (extent(slot.look, slot.q, BOOK_D).w + w) / 2);
+    layout.slots.some((slot) => slot.shelf === shelf && Math.abs(slot.x - x) < (extent(slot.look, slot.q).w + w) / 2);
   for (const needEmpty of [true, false]) {
     for (const shelf of order) {
       for (let x = w / 2; x <= surface(shelf).width - w / 2 + 1e-9; x += 0.1) {
@@ -621,6 +673,29 @@ function layoutFor(list, mode) {
   const risers = []; // { shelf, height } for each shelf that carries a riser
   let shelf = 0;
   let minCases = 1;
+  let topCase = 0;
+  let topX = 0;
+  const placeOnTop = (book) => {
+    const { look } = book;
+    if (topX > 0 && topX + look.thickness > CASE_W) {
+      topCase++;
+      topX = 0;
+    }
+    const topShelf = shelfOf(topCase, -1);
+    const x = look.thickness > CASE_W ? CASE_W / 2 : topX + look.thickness / 2;
+    slots.push({
+      ...book,
+      shelf: topShelf,
+      x,
+      y: look.height / 2,
+      z: frontZFor(look.depth),
+      q: IDENTITY_Q,
+      ...extent(look, IDENTITY_Q),
+      pullable: true,
+    });
+    topX = look.thickness > CASE_W ? CASE_W : topX + look.thickness;
+    minCases = Math.max(minCases, topCase + 1);
+  };
   if (mode === 'free') {
     minCases = free.cases;
     const byShelf = new Map();
@@ -630,7 +705,7 @@ function layoutFor(list, mode) {
         const key = `${s.id}:${vol}`;
         const p = free.books[key];
         if (!p) continue;
-        const slot = { key, series: s, vol, look, ...p, ...extent(look, p.q, BOOK_D), pullable: true };
+        const slot = { key, series: s, vol, look, ...p, ...extent(look, p.q), pullable: true };
         slots.push(slot);
         const surf = surface(p.shelf);
         if (surf.top) minCases = Math.max(minCases, surf.case + 1);
@@ -655,17 +730,42 @@ function layoutFor(list, mode) {
       for (let vol = 1; vol <= s.count; vol++) queue.push({ key: `${s.id}:${vol}`, series: s, vol, look });
     }
     let i = 0;
-    while (i < queue.length) i = packEfficientShelf(queue, i, shelf++, slots, risers, {
-      dense: mode === 'dense',
-      stacks: mode === 'dense' || efficientStacks,
-    });
-    shelf = slots.length ? slots.at(-1).shelf : 0;
+    let stalled = 0;
+    while (i < queue.length) {
+      const { look } = queue[i];
+      if (look.thickness > SHELF_W || !ROW_CLEAR.some((c) => look.height <= c)) {
+        placeOnTop(queue[i++]);
+        continue;
+      }
+      const nextI = packEfficientShelf(queue, i, shelf++, slots, risers, {
+        dense: mode === 'dense',
+        stacks: mode === 'dense' || efficientStacks,
+      });
+      if (nextI > i) {
+        i = nextI;
+        stalled = 0;
+      } else {
+        stalled++;
+        if (stalled >= SHELVES) {
+          placeOnTop(queue[i++]);
+          shelf -= stalled;
+          stalled = 0;
+        }
+      }
+    }
+    const interior = slots.filter((s) => s.shelf >= 0);
+    shelf = interior.length ? Math.max(...interior.map((s) => s.shelf)) : 0;
   } else {
     let x = 0;
     let spans = figureSpans(0);
     for (const s of list) {
       const look = lookOf(s);
+      const oversized = look.thickness > SHELF_W || !ROW_CLEAR.some((c) => look.height <= c);
       for (let vol = 1; vol <= s.count; vol++) {
+        if (oversized) {
+          placeOnTop({ key: `${s.id}:${vol}`, series: s, vol, look });
+          continue;
+        }
         let behind = false; // standing behind a figure
         for (;;) {
           if (x + look.thickness > SHELF_W || look.height > clearOf(shelf)) {
@@ -681,11 +781,11 @@ function layoutFor(list, mode) {
         }
         slots.push({
           key: `${s.id}:${vol}`, series: s, vol, look, shelf,
-          x: x + look.thickness / 2, y: look.height / 2, z: behind ? BACK_Z : BOOK_Z, q: IDENTITY_Q, pullable: !behind,
+          x: x + look.thickness / 2, y: look.height / 2, z: behind ? BACK_Z : frontZFor(look.depth), q: IDENTITY_Q, pullable: !behind,
         });
         x += look.thickness;
       }
-      x += SERIES_GAP;
+      if (!oversized) x += SERIES_GAP;
     }
   }
   for (const f of figures) {
@@ -1128,7 +1228,7 @@ function layBadge(mesh, look, q) {
   const sideways = Math.abs(Math.sin(roll)) > 0.5;
   badge.rotation.z = -roll;
   badge.scale.set(sideways ? along : across, sideways ? across : along, 1);
-  badge.position.set(0, -0.5 + (0.13 + thickness / 2) / height, 0.5 + 0.004 / BOOK_D);
+  badge.position.set(0, -0.5 + (0.13 + thickness / 2) / height, 0.5 + 0.004 / look.depth);
 }
 
 function syncScene() {
@@ -1170,7 +1270,7 @@ function syncScene() {
     }
     layBadge(mesh, slot.look, slot.q);
     mesh.material = materialsFor(slot.series, slot.look);
-    mesh.scale.set(slot.look.thickness, slot.look.height, BOOK_D);
+    mesh.scale.set(slot.look.thickness, slot.look.height, slot.look.depth);
     mesh.userData.slot = slot; // keep the rest of userData: the fall and turn state live there
   }
   for (const [key, mesh] of books) {
@@ -1430,7 +1530,7 @@ function worldPosForSpot(shelf, x, y, z) {
   return new THREE.Vector3(o.left + x, o.y + y, z);
 }
 
-const gizmoRadiusFor = (slot) => Math.max(slot.look.height, BOOK_D) * 0.72;
+const gizmoRadiusFor = (slot) => Math.max(slot.look.height, slot.look.depth) * 0.72;
 
 // Move what is being dragged (a record with wantZ and anchor) front to back.
 function nudgeDepth(d, dz) {
@@ -1852,7 +1952,7 @@ window.addEventListener(
       const inspMesh = books.get(inspectedKey);
       if (inspMesh) {
         const { look } = inspMesh.userData.slot;
-        const bookRadius = Math.hypot(look.thickness, look.height, BOOK_D) / 2;
+        const bookRadius = Math.hypot(look.thickness, look.height, look.depth) / 2;
         if (hitTestScreen(event.clientX, event.clientY, inspMesh.position, bookRadius, camera, canvas.getBoundingClientRect(), 1.3)) {
           inspectTargetQuat = null;
           inspectSpin.omega = 0;
@@ -1904,7 +2004,7 @@ window.addEventListener(
     }
     if (layoutMode !== 'free') return;
     const { slot } = mesh.userData;
-    const planeZ = slot.z + extent(slot.look, slot.q, BOOK_D).d / 2;
+    const planeZ = slot.z + extent(slot.look, slot.q).d / 2;
     const hit = planeHit(event, planeZ);
     drag = {
       mesh, slot, event,
@@ -1930,7 +2030,7 @@ function startMoving() {
 function updateDrag() {
   const hit = planeHit(drag.event, drag.planeZ);
   if (!hit) return false;
-  const range = zRange(extent(drag.slot.look, drag.q, BOOK_D).d);
+  const range = zRange(extent(drag.slot.look, drag.q).d);
   const fixed = shiftDepth(drag, hit, range);
   drag.wantZ = clamp(drag.wantZ, range[0], Math.max(...range));
   const { shelf, floorY, left } = shelfAt(hit, fixed);
@@ -1975,7 +2075,7 @@ function moveBook(slot, spot) {
 
 function moveSeries(slot, spot) {
   const { series: moving, look } = slot;
-  const { w, h } = extent(look, IDENTITY_Q, BOOK_D);
+  const { w, h, d } = extent(look, IDENTITY_Q);
   snapshot();
   const nextBooks = { ...free.books };
   const touched = new Set();
@@ -1997,8 +2097,8 @@ function moveSeries(slot, spot) {
       if (next && Math.abs(next.x - x) < 1e-6 && Math.abs(next.z - z) < 1e-6) place = { shelf, ...next };
     }
     if (!place) {
-      const gap = firstGap(nextBooks, w, h, surface(shelf).top ? 0 : shelf);
-      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: BOOK_Z, q: IDENTITY_Q };
+      const gap = firstGap(nextBooks, w, h, surface(shelf).top ? 0 : shelf, d);
+      place = { shelf: gap.shelf, x: gap.x, y: h / 2, z: frontZFor(look.depth), q: IDENTITY_Q };
     }
     nextBooks[key] = place;
     touched.add(place.shelf);
@@ -2026,9 +2126,9 @@ function dropBook(slot, spot) {
 function standUp(slot) {
   if (!slot || quatEqual(slot.q, IDENTITY_Q)) return;
   const others = physics.bodiesIn(free.books, slot.shelf, slot.key);
-  const upright = extent(slot.look, IDENTITY_Q, BOOK_D);
+  const upright = extent(slot.look, IDENTITY_Q);
   const surf = surface(slot.shelf);
-  const halfExtents = [slot.look.thickness / 2, slot.look.height / 2, BOOK_D / 2];
+  const halfExtents = [slot.look.thickness / 2, slot.look.height / 2, slot.look.depth / 2];
   const stands = (spot) =>
     !physics
       .unstable([...others, makeOBB(slot.key, slot.shelf, spot.x, spot.y, spot.z, spot.q, halfExtents)], surf)
@@ -2092,7 +2192,7 @@ function nudgeYawInPlace(slot, deltaDeg) {
 }
 
 function pushBook(slot, dz) {
-  const range = zRange(extent(slot.look, slot.q, BOOK_D).d);
+  const range = zRange(extent(slot.look, slot.q).d);
   const want = clamp(slot.z + dz, range[0], Math.max(...range));
   const spot = physics.resolveDepth(slot.shelf, physics.bodiesIn(free.books, slot.shelf, slot.key), slot.look, slot.x, want, slot.q);
   if (spot && (spot.z - slot.z) * dz > 1e-6) moveBook(slot, { ...spot, shelf: slot.shelf });
@@ -2764,7 +2864,42 @@ function renderList() {
     del.setAttribute('aria-label', `Remove ${s.title} from the shelf`);
     del.title = 'Remove series';
     controlsEl.append(dec, el('span', 'count', String(s.count)), inc, del);
-    li.append(swatch, text, controlsEl);
+    const sizeBox = el('div', 'series-size');
+    const sizeHeader = el('div', 'series-size-header');
+    const toggleLabel = el('label', 'series-size-toggle');
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.dataset.act = 'toggle-size';
+    toggle.checked = Boolean(s.bookSize?.enabled);
+    toggle.setAttribute('aria-label', `Custom book size for ${s.title}`);
+    toggleLabel.append(toggle, ' Custom size');
+    sizeHeader.append(toggleLabel);
+    if (s.bookSize?.enabled) {
+      sizeHeader.append(el('span', 'series-size-summary', formatBookSize(s.bookSize)));
+    }
+    sizeBox.append(sizeHeader);
+    if (s.bookSize?.enabled) {
+      const fields = el('div', 'series-size-fields');
+      for (const [dim, label] of [
+        ['height', 'Height'],
+        ['width', 'Width'],
+        ['length', 'Length'],
+      ]) {
+        const fieldLabel = el('label', '', label);
+        const input = document.createElement('input');
+        input.type = 'number';
+        input.step = '0.01';
+        input.min = String(BOOK_SIZE_LIMITS[dim][0]);
+        input.max = String(BOOK_SIZE_LIMITS[dim][1]);
+        input.dataset.dim = dim;
+        input.value = String(s.bookSize[dim]);
+        input.setAttribute('aria-label', `${s.title} custom ${label.toLowerCase()} in inches`);
+        fieldLabel.append(input);
+        fields.append(fieldLabel);
+      }
+      sizeBox.append(fields);
+    }
+    li.append(swatch, text, controlsEl, sizeBox);
     return li;
   });
   if (!rows.length) rows.push(el('li', 'empty', series.length ? 'No matches.' : 'The shelf is empty. Add a series above.'));
@@ -2784,6 +2919,7 @@ function select(id, { reveal = false, focus = false } = {}) {
 listEl.addEventListener('click', (event) => {
   const row = event.target.closest('li[data-id]');
   if (!row) return;
+  if (event.target.closest('.series-size')) return;
   const id = row.dataset.id;
   const act = event.target.closest('button')?.dataset.act;
   if (act === 'inc') changeCount(id, 1);
@@ -2792,6 +2928,19 @@ listEl.addEventListener('click', (event) => {
   else {
     setSheet('peek'); // first, so the camera fits the series into the shelf left showing
     select(id, { focus: true });
+  }
+});
+
+listEl.addEventListener('change', (event) => {
+  const row = event.target.closest('li[data-id]');
+  if (!row) return;
+  const id = row.dataset.id;
+  const target = event.target;
+  if (target.matches('input[data-act="toggle-size"]')) {
+    setSeriesBookSize(id, (prev) => ({ ...prev, enabled: target.checked }));
+  } else if (target.matches('input[data-dim]')) {
+    const dim = target.dataset.dim;
+    setSeriesBookSize(id, (prev) => ({ ...prev, enabled: true, [dim]: target.value }));
   }
 });
 
@@ -3064,7 +3213,9 @@ document.getElementById('reset').addEventListener('click', () => {
 });
 
 document.getElementById('export').addEventListener('click', () => {
-  const data = series.map(({ title, author, count }) => ({ title, author, count }));
+  const data = series.map(({ title, author, count, bookSize }) =>
+    bookSize ? { title, author, count, bookSize } : { title, author, count },
+  );
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
@@ -3671,8 +3822,8 @@ window.__shelf = {
     const a = layout.slots.find((item) => item.key === keyA);
     const b = layout.slots.find((item) => item.key === keyB);
     if (!a || !b || a.shelf !== b.shelf) return false;
-    const obbA = makeOBB(a.key, a.shelf, a.x, a.y, a.z, a.q, [a.look.thickness / 2, a.look.height / 2, BOOK_D / 2]);
-    const obbB = makeOBB(b.key, b.shelf, b.x, b.y, b.z, b.q, [b.look.thickness / 2, b.look.height / 2, BOOK_D / 2]);
+    const obbA = makeOBB(a.key, a.shelf, a.x, a.y, a.z, a.q, [a.look.thickness / 2, a.look.height / 2, a.look.depth / 2]);
+    const obbB = makeOBB(b.key, b.shelf, b.x, b.y, b.z, b.q, [b.look.thickness / 2, b.look.height / 2, b.look.depth / 2]);
     return obbIntersects(obbA, obbB);
   },
   standUp: (key) => standUp(layout.slots.find((item) => item.key === key)),
@@ -3688,6 +3839,7 @@ window.__shelf = {
   },
   moveFigure,
   setDims: (raw) => changeDims(raw),
+  setBookSize: (id, raw) => setSeriesBookSize(id, (prev) => ({ ...prev, ...raw })),
   turns: TURNS,
   get limits() { return { SHELF_W, CASE_W, CASE_H, TOP_CLEAR, BOOK_D, CASE_D, BOOK_Z, SHELVES, TWO_DEEP, clears: ROW_CLEAR, floors: ROW_FLOOR }; },
   overhung: () => {
