@@ -238,7 +238,7 @@ export function extent(look, q, bookD = 1.15) {
   const { u0, u1, u2 } = basisFromQuat(tuple);
   const sx = look.thickness;
   const sy = look.height;
-  const sz = bookD;
+  const sz = look.depth ?? bookD;
   return {
     w: Math.abs(u0[0]) * sx + Math.abs(u1[0]) * sy + Math.abs(u2[0]) * sz,
     h: Math.abs(u0[1]) * sx + Math.abs(u1[1]) * sy + Math.abs(u2[1]) * sz,

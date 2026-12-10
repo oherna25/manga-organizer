@@ -47,8 +47,10 @@ export function createShelfPhysics(env) {
   const tipAxis = (body) =>
     !body.fig && body.h > TIP * Math.min(body.w, body.d) ? (body.w <= body.d ? 'x' : 'z') : null;
 
+  const bookDepthOf = (look) => look.depth ?? getBookDepth();
+
   const bookOBB = (key, shelf, x, y, z, q, look) =>
-    makeOBB(key, shelf, x, y, z, q, [look.thickness / 2, look.height / 2, getBookDepth() / 2]);
+    makeOBB(key, shelf, x, y, z, q, [look.thickness / 2, look.height / 2, bookDepthOf(look) / 2]);
 
   function bodiesIn(books, shelf, skipKey) {
     const out = [];
@@ -336,7 +338,7 @@ export function createShelfPhysics(env) {
   }
 
   function resolveDepth(shelf, bodies, look, x, wantZ, q, opts) {
-    const { d } = extent(look, q, getBookDepth());
+    const { d } = extent(look, q, bookDepthOf(look));
     return nearestDepth(wantZ, zRange(d), (z) => placeSpot(shelf, bodies, look, x, z, q, opts));
   }
 
@@ -413,11 +415,11 @@ export function createShelfPhysics(env) {
 
   function fitRotation(shelf, bodies, look, originPose, targetQ, { allowWedge = true } = {}) {
     const surf = surface(shelf);
-    const originH = extent(look, originPose.q, getBookDepth()).h;
+    const originH = extent(look, originPose.q, bookDepthOf(look)).h;
     const originBottom = Math.max(0, originPose.y - originH / 2);
 
     const tryFitWith = (useBodies, q) => {
-      const { h, d } = extent(look, q, getBookDepth());
+      const { h, d } = extent(look, q, bookDepthOf(look));
       const [back, front] = zRange(d);
       const accept = (s) => s && s.y - h / 2 <= originBottom + FIT_CLIMB_TOL;
 
@@ -460,7 +462,7 @@ export function createShelfPhysics(env) {
     }
 
     const diagnoseBlocker = () => {
-      const { w, h, d } = extent(look, targetQ, getBookDepth());
+      const { w, h, d } = extent(look, targetQ, bookDepthOf(look));
       const [back, front] = zRange(d);
       if (w > surf.width) return 'wall';
       if (back > front + 1e-9) return 'depth';
@@ -564,7 +566,7 @@ export function createShelfPhysics(env) {
         for (const option of options) {
           const spot = dropSpot(shelf, others, look, option.x, option.z, option.q);
           if (!spot) continue;
-          const low = spot.y - extent(look, option.q, getBookDepth()).h / 2;
+          const low = spot.y - extent(look, option.q, bookDepthOf(look)).h / 2;
           if (slide ? low < bottom - 1e-6 : low <= bottom + 0.4 * body.h) {
             landed = spot;
             break;

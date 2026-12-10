@@ -322,3 +322,55 @@ test('resolveDepth shifts behind a blocking figure and angled neighbour props ca
   propBooks['s1:upright'] = { shelf: 0, ...cardinalSpot };
   assert.deepEqual(physics.unstable(physics.bodiesIn(propBooks, 0), surface(0)), []);
 });
+
+test('createShelfPhysics respects per-book look.depth, thickness, and height for placement, OBB, and depth range', () => {
+  const deepBook = { thickness: 0.4, height: 2.1, depth: 2.0 };
+  const slimBook = { thickness: 0.16, height: 1.72, depth: 0.8 };
+  const tooDeepBook = { thickness: 0.3, height: 1.9, depth: 3.2 };
+
+  const { physics, zRange } = makeEnv({
+    width: 5.0,
+    clear: 2.6,
+    caseD: 2.8,
+    looks: { deep: deepBook, slim: slimBook, tooDeep: tooDeepBook },
+  });
+
+  const [deepBack, deepFront] = zRange(deepBook.depth);
+  const placedDeep = physics.dropSpot(0, [], deepBook, 1.0, 10, IDENTITY_Q);
+  assert.ok(placedDeep);
+  assert.ok(Math.abs(placedDeep.z - deepFront) < 1e-6);
+  assert.ok(Math.abs(placedDeep.y - deepBook.height / 2) < 1e-6);
+
+  assert.equal(physics.dropSpot(0, [], tooDeepBook, 1.0, 0, IDENTITY_Q), null);
+
+  const books = { 'deep:1': { shelf: 0, ...placedDeep } };
+  const bodies = physics.bodiesIn(books, 0);
+  assert.equal(bodies.length, 1);
+  assert.ok(Math.abs(bodies[0].d - deepBook.depth) < 1e-6);
+  assert.ok(Math.abs(bodies[0].w - deepBook.thickness) < 1e-6);
+  assert.ok(Math.abs(bodies[0].h - deepBook.height) < 1e-6);
+
+  const beside = physics.dropSpot(0, bodies, slimBook, placedDeep.x + 0.25, deepFront, IDENTITY_Q);
+  assert.ok(beside);
+  const minSep = (deepBook.thickness + slimBook.thickness) / 2;
+  assert.ok(Math.abs(beside.x - placedDeep.x) >= minSep - 1e-5 || beside.y >= deepBook.height + slimBook.height / 2 - 1e-5);
+
+  const fig = { id: 'f1', shelf: 0, x: 2.5, z: 0.8, w: 0.7, h: 1.4 };
+  const envWithFig = makeEnv({
+    width: 5.0,
+    clear: 2.6,
+    caseD: 3.0,
+    figures: [fig],
+    looks: { deep: deepBook, slim: slimBook },
+  });
+  const wantZ = envWithFig.zRange(slimBook.depth)[1];
+  const resolvedSlim = envWithFig.physics.resolveDepth(0, envWithFig.physics.bodiesIn({}, 0), slimBook, 2.5, wantZ, IDENTITY_Q);
+  assert.ok(resolvedSlim);
+  assert.ok(resolvedSlim.z <= fig.z - fig.w / 2 - slimBook.depth / 2 + 1e-5);
+  assert.ok(resolvedSlim.z > fig.z - fig.w / 2 - deepBook.depth / 2);
+
+  const resolvedDeep = envWithFig.physics.resolveDepth(0, envWithFig.physics.bodiesIn({}, 0), deepBook, 2.5, wantZ, IDENTITY_Q);
+  assert.equal(resolvedDeep, null);
+
+  assert.ok(deepBack < deepFront);
+});

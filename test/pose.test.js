@@ -286,3 +286,25 @@ test('spineBadgeRoll is yaw-invariant, quantized to multiples of pi/2, and guard
   assert.equal(spineBadgeRoll(spineUp), 0);
   assert.equal(spineBadgeRoll(spineDown), 0);
 });
+
+test('extent respects per-series look.depth and falls back to bookD when omitted', () => {
+  const custom = { thickness: 0.35, height: 2.2, depth: 1.9 };
+  const upright = extent(custom, IDENTITY_Q);
+  assert.ok(Math.abs(upright.w - 0.35) < 1e-6);
+  assert.ok(Math.abs(upright.h - 2.2) < 1e-6);
+  assert.ok(Math.abs(upright.d - 1.9) < 1e-6);
+
+  const coverOut = extent(custom, COVER_OUT_Q);
+  assert.ok(Math.abs(coverOut.w - 1.9) < 1e-6);
+  assert.ok(Math.abs(coverOut.h - 2.2) < 1e-6);
+  assert.ok(Math.abs(coverOut.d - 0.35) < 1e-6);
+
+  const flat = extent(custom, FLAT_Q);
+  assert.ok(Math.abs(flat.w - 2.2) < 1e-6);
+  assert.ok(Math.abs(flat.h - 0.35) < 1e-6);
+  assert.ok(Math.abs(flat.d - 1.9) < 1e-6);
+
+  const legacy = { thickness: 0.2, height: 1.8 };
+  const withFallback = extent(legacy, IDENTITY_Q, 1.4);
+  assert.ok(Math.abs(withFallback.d - 1.4) < 1e-6);
+});
