@@ -48,7 +48,7 @@ function retryDelay(headers) {
   return Math.max(1000, wait);
 }
 
-async function anilist(query, variables) {
+export async function anilist(query, variables) {
   for (let attempt = 0; ; attempt++) {
     const res = await fetch(ANILIST, {
       method: 'POST',
@@ -60,7 +60,7 @@ async function anilist(query, variables) {
       continue;
     }
     const body = await res.json().catch(() => ({}));
-    if (!res.ok) {
+    if (!res.ok || !body.data) {
       throw new Error(body.errors?.[0]?.message || res.statusText || `AniList request failed (HTTP ${res.status})`);
     }
     return body.data;
@@ -81,7 +81,7 @@ function authorOf(media) {
 
 const titleOf = (media) => media.title.english || media.title.romaji;
 
-const coverOfMedia = (media) => ({
+export const coverOfMedia = (media) => ({
   id: media.id,
   idMal: media.idMal ?? null,
   match: titleOf(media),

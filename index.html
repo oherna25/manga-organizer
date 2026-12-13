@@ -12,6 +12,7 @@
     <aside id="panel" data-sheet="peek">
       <button type="button" id="sheet-handle" aria-label="Show or hide the panel" aria-expanded="false"></button>
       <header>
+        <a id="switch-shelf" href="?mode=anime">Anime shelf</a>
         <h1>Manga Shelf</h1>
         <p id="totals"></p>
       </header>
@@ -28,6 +29,13 @@
           <span class="for-mouse">Drag to orbit · scroll to zoom · click a book to inspect it in 3D</span>
         </p>
       </div>
+
+      <form id="profile" hidden>
+        <select aria-label="Profile source" id="provider"><option>AniList</option><option>MyAnimeList</option></select>
+        <input id="username" placeholder="Public username" aria-label="Public username" required />
+        <button>Load DVDs</button>
+        <small role="status">Loading a profile replaces this DVD shelf. Planned shows are skipped.</small>
+      </form>
 
       <form id="add-form" autocomplete="off">
         <input id="add-title" placeholder="Title" required />

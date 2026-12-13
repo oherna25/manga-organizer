@@ -1,3 +1,4 @@
+import { fetchShows } from './anime.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import seed from './collection.json';
@@ -47,7 +48,9 @@ import {
 // Collection state (persisted in localStorage, seeded from the spreadsheet)
 // ---------------------------------------------------------------------------
 
-const STORAGE_KEY = 'manga-shelf-v1';
+const anime = new URLSearchParams(location.search).get('mode') === 'anime';
+const shelfKey = (suffix) => (anime ? 'anime' : 'manga') + '-shelf-' + suffix;
+const STORAGE_KEY = shelfKey('v1');
 const MAX_COUNT = 999;
 const MAX_UNDO = 50;
 
@@ -65,7 +68,12 @@ function normalize(items) {
         author: String(item.author ?? '').trim().replace(/\s+/g, ' '),
         count: Math.min(MAX_COUNT, Math.max(1, Math.round(Number(item.count)) || 1)),
       };
-      if (title) {
+      if (anime) {
+        if (!Array.isArray(item.seasons) || !item.seasons.length ||
+            item.seasons.some(season => !Number.isInteger(season?.number) || typeof season.match !== 'string')) throw new Error('Expected an anime shelf export.');
+        entry.seasons = item.seasons;
+        entry.count = item.seasons.length;
+      } else if (title) {
         const bookSize = cleanBookSize(item.bookSize, defaultBookInches(defaultLookOf({ title })));
         if (bookSize) entry.bookSize = bookSize;
       }
@@ -82,10 +90,10 @@ function load() {
   } catch (err) {
     console.warn('Saved collection was unreadable, starting from the spreadsheet', err);
   }
-  return normalize(seed);
+  return normalize(anime ? [] : seed);
 }
 
-const FREE_KEY = 'manga-shelf-free-v1';
+const FREE_KEY = shelfKey('free-v1');
 
 function loadFree() {
   try {
@@ -146,7 +154,7 @@ function apply(next, nextFree = free, nextDims = dims, nextFigures = figures) {
 
 function changeCount(id, delta) {
   const current = series.find((s) => s.id === id);
-  if (!current || current.count + delta < 1 || current.count + delta > MAX_COUNT) return;
+  if (anime || !current || current.count + delta < 1 || current.count + delta > MAX_COUNT) return;
   commit(
     series.map((s) =>
       s.id === id ? { ...s, count: Math.min(MAX_COUNT, Math.max(1, s.count + delta)) } : s,
@@ -178,14 +186,14 @@ function setSeriesBookSize(id, updater) {
 const SIDE = ((24.49 - 23.2) / 2) * INCH; // side panel thickness
 const BOARD = 0.16;
 const BASE = 0.8 * INCH;
-const BOOK_D = DEFAULT_BOOK_D;
+const BOOK_D = anime ? 1.35 : DEFAULT_BOOK_D;
 const SERIES_GAP = 0.05;
 const MAX_BOOK_H = 1.92;
 const MAX_RISER = 0.6;
 const STACK_W = MAX_BOOK_H + 0.03; // a flat book lies with its height along the shelf
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 
-const DIMS_KEY = 'manga-shelf-case-v1';
+const DIMS_KEY = shelfKey('case-v1');
 const DEFAULT_DIMS = { height: 71.18, width: 24.49, depth: 11.57, shelves: 5 }; // inches
 const DIM_LIMITS = { height: [12, 120], width: [8, 72], depth: [6, 24], shelves: [1, 20] };
 // With even spacing, every shelf has to be tall enough for the tallest book to stand on.
@@ -303,7 +311,7 @@ function riserFor(clear) {
 
 // Figures stand on a shelf board, in front of the books: a book may sit behind a figure but
 // never in front of one. Sizes are typical for each kind, as height and base width.
-const FIGURES_KEY = 'manga-shelf-figures-v1';
+const FIGURES_KEY = shelfKey('figures-v1');
 const FIGURE_SIZES = {
   chibi: { label: 'Chibi (Nendoroid)', h: 1.0, w: 0.7, chibi: true },
   '1/12': { label: '1/12 (figma)', h: 1.45, w: 0.8 },
@@ -397,6 +405,7 @@ function defaultLookOf(s) {
 
 function lookOf(s) {
   const base = defaultLookOf(s);
+  if (anime) return { ...base, thickness: 0.14, height: 1.9, depth: BOOK_D };
   return { ...base, ...resolveBookDims(s.bookSize, base) };
 }
 
@@ -414,7 +423,7 @@ const caseX = (index, cases) => (index - (cases - 1) / 2) * CASE_W;
 // It holds the most books, and the back row is hidden behind the front one.
 // A case too shallow for two rows gets the front row only, and a riser is used only where a
 // raised book still fits under the board above. A shelf too short for the next book is skipped.
-const LAYOUT_KEY = 'manga-shelf-layout-v1';
+const LAYOUT_KEY = shelfKey('layout-v1');
 
 function packEfficientShelf(queue, start, shelf, out, risers, { dense, stacks: flat }) {
   let i = start;
@@ -869,7 +878,7 @@ scene.add(floor, wall);
 
 const unitBox = new THREE.BoxGeometry(1, 1, 1);
 const woodMaterial = new THREE.MeshStandardMaterial({ color: 0x1b1b1d, roughness: 0.55 }); // black wood finish
-const pagesMaterial = new THREE.MeshStandardMaterial({ color: 0xf2ead8, roughness: 0.95 });
+const pagesMaterial = new THREE.MeshStandardMaterial({ color: anime ? 0x141519 : 0xf2ead8, roughness: anime ? 0.32 : 0.95 });
 
 const caseGroup = new THREE.Group();
 const bookGroup = new THREE.Group();
@@ -919,7 +928,7 @@ function buildCases(cases) {
 
 // Cover art. src/covers.json is generated by scripts/fetch-covers.mjs; series added in the app
 // are looked up on AniList once and remembered in localStorage.
-const COVER_CACHE_KEY = 'manga-shelf-covers-v1';
+const COVER_CACHE_KEY = shelfKey('covers-v1');
 const titleKey = (title) => title.trim().toLowerCase().replace(/\s+/g, ' ');
 let lookedUp = {};
 try {
@@ -929,12 +938,13 @@ try {
 }
 
 function coverOf(s) {
+  if (anime) return s.seasons[0];
   const k = titleKey(s.title);
   return seedCovers[k] || lookedUp[k] || null;
 }
 
-const ORDER_KEY = 'manga-shelf-order-v1';
-const MAL_CACHE_KEY = 'manga-shelf-mal-v1';
+const ORDER_KEY = shelfKey('order-v1');
+const MAL_CACHE_KEY = shelfKey('mal-v1');
 let orderBy = normalizeOrderMode(localStorage.getItem(ORDER_KEY));
 let malCache = {};
 try {
@@ -1051,6 +1061,21 @@ function loadImage(url) {
 }
 
 function imageTexture(img) {
+  if (anime) {
+    const sleeve = document.createElement('canvas');
+    sleeve.width = img.width;
+    sleeve.height = img.height;
+    const ctx = sleeve.getContext('2d');
+    ctx.fillStyle = '#15161a';
+    ctx.fillRect(0, 0, img.width, img.height);
+    ctx.scale(img.width, img.height);
+    ctx.drawImage(img, 0.018, 0.019, 0.964, 0.962);
+    ctx.fillStyle = '#ffffff33';
+    ctx.fillRect(0.025, 0.019, 0.009, 0.962);
+    ctx.fillStyle = '#0004';
+    ctx.fillRect(0.034, 0.019, 0.01, 0.962);
+    img = sleeve;
+  }
   const texture = new THREE.Texture(img);
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
@@ -1078,6 +1103,15 @@ function drawSpine(canvas, s, color, img) {
   ctx.fillStyle = ink;
   if (!img) ctx.fillRect(0, 22, canvas.width, 5);
   ctx.fillRect(0, canvas.height - 27, canvas.width, 5);
+  if (anime) {
+    ctx.fillStyle = '#121318';
+    ctx.fillRect(0, 0, canvas.width, 7);
+    ctx.fillRect(0, canvas.height - 36, canvas.width, 36);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'italic 900 22px Arial';
+    ctx.fillText('DVD', 8, canvas.height - 10);
+    ctx.fillStyle = ink;
+  }
   ctx.translate(canvas.width / 2, textTop);
   ctx.rotate(Math.PI / 2);
   ctx.textBaseline = 'middle';
@@ -1090,14 +1124,18 @@ function drawSpine(canvas, s, color, img) {
   ctx.fillText(s.title, 0, 2, room);
 }
 
-const seriesMaterials = new Map(); // series id -> { title, coverUrl, materials, textures, ... }
+const seriesMaterials = new Map();
 
-function materialsFor(s, look) {
-  const cover = coverOf(s);
+const materialKey = slot => anime ? slot.key : slot.series.id;
+
+function materialsFor(slot) {
+  const { series: s, look, vol } = slot;
+  const id = materialKey(slot);
+  const cover = anime ? s.seasons[vol - 1] : coverOf(s);
   const coverUrl = cover ? cover.cover : null;
-  const cached = seriesMaterials.get(s.id);
+  const cached = seriesMaterials.get(id);
   if (cached && cached.title === s.title && cached.coverUrl === coverUrl) return cached.materials;
-  if (cached) disposeMaterials(s.id);
+  if (cached) disposeMaterials(id);
 
   const color = (cover && cover.color) || cssColor(look);
   const canvas = document.createElement('canvas');
@@ -1114,12 +1152,12 @@ function materialsFor(s, look) {
   // BoxGeometry face order: +x (front cover), -x (back cover), +y, -y, +z (spine, faces the room), -z
   const materials = [front, back, pagesMaterial, pagesMaterial, spine, pagesMaterial];
   const entry = { title: s.title, coverUrl, cover, materials, textures: [spineTexture], large: false };
-  seriesMaterials.set(s.id, entry);
+  seriesMaterials.set(id, entry);
 
   if (coverUrl) {
     loadImage(coverUrl)
       .then((img) => {
-        if (seriesMaterials.get(s.id) !== entry) return; // replaced or removed while loading
+        if (seriesMaterials.get(id) !== entry) return; // replaced or removed while loading
         if (!front.map) {
           front.map = imageTexture(img);
           front.color.set(0xffffff);
@@ -1181,7 +1219,7 @@ function badgeMaterial(vol) {
     ctx.fillStyle = '#fffaf0';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    const text = String(vol);
+    const text = anime ? `S${vol}` : String(vol);
     ctx.font = `700 ${text.length > 2 ? 40 : text.length > 1 ? 54 : 64}px -apple-system, "Helvetica Neue", Arial, sans-serif`;
     ctx.fillText(text, 48, 51);
     const texture = new THREE.CanvasTexture(canvas);
@@ -1271,7 +1309,7 @@ function syncFigures() {
 const books = new Map(); // "seriesId:volume" -> mesh
 let layout = { slots: [], cases: 1, risers: [] };
 const LAYOUT_MODES = ['standard', 'efficient', 'dense', 'free'];
-const STACKS_KEY = 'manga-shelf-stacks-v1';
+const STACKS_KEY = shelfKey('stacks-v1');
 let efficientStacks = localStorage.getItem(STACKS_KEY) !== 'off'; // only the Efficient layout reads it
 let seedFrom = 'standard'; // the packed layout free float starts from
 let layoutMode = LAYOUT_MODES.includes(localStorage.getItem(LAYOUT_KEY)) ? localStorage.getItem(LAYOUT_KEY) : 'standard';
@@ -1330,7 +1368,7 @@ function syncScene() {
     live.add(slot.key);
     let mesh = books.get(slot.key);
     if (!mesh) {
-      mesh = new THREE.Mesh(unitBox, materialsFor(slot.series, slot.look));
+      mesh = new THREE.Mesh(unitBox, materialsFor(slot));
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       mesh.position.copy(slot.position);
@@ -1340,8 +1378,9 @@ function syncScene() {
       books.set(slot.key, mesh);
       bookGroup.add(mesh);
     }
+    if (anime) mesh.children[0].material = badgeMaterial(slot.series.seasons[slot.vol - 1].number);
     layBadge(mesh, slot.look, slot.q);
-    mesh.material = materialsFor(slot.series, slot.look);
+    mesh.material = materialsFor(slot);
     mesh.scale.set(slot.look.thickness, slot.look.height, slot.look.depth);
     mesh.userData.slot = slot; // keep the rest of userData: the fall and turn state live there
   }
@@ -1370,7 +1409,7 @@ function syncScene() {
       }
     }
   }
-  const ids = new Set(series.map((s) => s.id));
+  const ids = new Set(layout.slots.map(materialKey));
   for (const id of [...seriesMaterials.keys()]) if (!ids.has(id)) disposeMaterials(id);
   firstSync = false;
   renderLayoutNote();
@@ -1532,7 +1571,7 @@ function showTooltip(event) {
     return;
   }
   const { series: s, vol } = hovered.userData.slot;
-  tooltip.replaceChildren(`${s.title} · vol. ${vol} of ${s.count}`);
+  tooltip.replaceChildren(anime ? s.seasons[vol - 1].match : `${s.title} · vol. ${vol} of ${s.count}`);
   if (s.author) {
     const small = document.createElement('small');
     small.textContent = s.author;
@@ -1764,7 +1803,7 @@ function openInspect(slot) {
   inspectTargetQuat = null;
   inspectSpin.axis.set(0, 1, 0);
   inspectSpin.omega = 0;
-  useLargeCover(slot.series.id);
+  useLargeCover(materialKey(slot));
   flyTo(new THREE.Vector3(slot.position.x, slot.position.y, INSPECT_Z), 3, 2.6, 5.5);
   if (groupId !== slot.series.id) groupId = null;
   select(slot.series.id, { reveal: true });
@@ -2181,7 +2220,7 @@ function moveSeries(slot, spot) {
   apply(series, { ...free, books: nextBooks });
 }
 
-const TOGETHER_KEY = 'manga-shelf-together-v1';
+const TOGETHER_KEY = shelfKey('together-v1');
 const TOGETHER_MODES = ['off', 'shelf', 'bookcase'];
 let keepTogether = TOGETHER_MODES.includes(localStorage.getItem(TOGETHER_KEY)) ? localStorage.getItem(TOGETHER_KEY) : 'off';
 let groupId = null;
@@ -2892,7 +2931,7 @@ function el(tag, className, text) {
 
 function renderList() {
   const volumes = series.reduce((sum, s) => sum + s.count, 0);
-  totalsEl.textContent = `${series.length} series · ${volumes} volumes` +
+  totalsEl.textContent = `${series.length} series · ${volumes} ${anime ? "DVDs" : "volumes"}` +
     (figures.length ? ` · ${figures.length} figure${figures.length === 1 ? '' : 's'}` : '');
   undoEl.disabled = undoStack.length === 0;
 
@@ -2924,7 +2963,7 @@ function renderList() {
       swatch.src = cover.cover;
     }
     const text = el('div', 'text');
-    const baseAuthor = s.author || '—';
+    const baseAuthor = anime ? s.count + (s.count === 1 ? ' season' : ' seasons') : s.author || '—';
     const score = showMal ? malScoreOf(s) : null;
     const authorLine = showMal
       ? `${baseAuthor} · ${score !== null ? `★ ${score.toFixed(2)}` : 'Unrated'}`
@@ -2932,6 +2971,15 @@ function renderList() {
     text.append(el('div', 'title', s.title), el('div', 'author', authorLine));
     text.title = s.title;
     const controlsEl = el('div', 'controls');
+    const del = el('button', 'remove', '✕');
+    del.dataset.act = 'del';
+    del.setAttribute('aria-label', `Remove ${s.title} from the shelf`);
+    del.title = 'Remove series';
+    if (anime) {
+      controlsEl.append(del);
+      li.append(swatch, text, controlsEl);
+      return li;
+    }
     const dec = el('button', '', '−');
     dec.dataset.act = 'dec';
     dec.disabled = s.count <= 1;
@@ -2939,10 +2987,6 @@ function renderList() {
     const inc = el('button', '', '+');
     inc.dataset.act = 'inc';
     inc.setAttribute('aria-label', `Add a volume of ${s.title}`);
-    const del = el('button', 'remove', '✕');
-    del.dataset.act = 'del';
-    del.setAttribute('aria-label', `Remove ${s.title} from the shelf`);
-    del.title = 'Remove series';
     controlsEl.append(dec, el('span', 'count', String(s.count)), inc, del);
     const sizeBox = el('div', 'series-size');
     const sizeHeader = el('div', 'series-size-header');
@@ -2982,7 +3026,7 @@ function renderList() {
     li.append(swatch, text, controlsEl, sizeBox);
     return li;
   });
-  if (!rows.length) rows.push(el('li', 'empty', series.length ? 'No matches.' : 'The shelf is empty. Add a series above.'));
+  if (!rows.length) rows.push(el('li', 'empty', series.length ? 'No matches.' : anime ? 'Enter a profile above to fill your DVD shelf.' : 'The shelf is empty. Add a series above.'));
   const scroll = listEl.scrollTop;
   listEl.replaceChildren(...rows);
   listEl.scrollTop = scroll;
@@ -3104,6 +3148,7 @@ function renderLayoutNote() {
     : typeof note === 'function'
       ? note(efficientStacks)
       : note;
+  if (anime) layoutNoteEl.textContent = layoutNoteEl.textContent.replace(/\bbook(s?)\b/g, 'DVD$1');
   if (orderBy === 'mal' && isOrderableLayout(layoutMode) && malPending > 0) {
     layoutNoteEl.textContent += ` Fetching MyAnimeList ratings (${malPending} remaining)…`;
   }
@@ -3318,18 +3363,18 @@ undoEl.addEventListener('click', () => {
 });
 
 document.getElementById('reset').addEventListener('click', () => {
-  commit(seed);
+  commit(anime ? [] : seed);
   overview(false);
 });
 
 document.getElementById('export').addEventListener('click', () => {
-  const data = series.map(({ title, author, count, bookSize }) =>
+  const data = anime ? series : series.map(({ title, author, count, bookSize }) =>
     bookSize ? { title, author, count, bookSize } : { title, author, count },
   );
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = document.createElement('a');
   link.href = url;
-  link.download = 'manga-collection.json';
+  link.download = anime ? 'anime-collection.json' : 'manga-collection.json';
   link.click();
   URL.revokeObjectURL(url);
 });
@@ -3348,6 +3393,48 @@ importFile.addEventListener('change', async () => {
     alert(`Could not import ${file.name}: ${err.message}`);
   }
 });
+
+if (anime) {
+  document.body.classList.add('anime');
+  document.title = document.querySelector('h1').textContent = 'Anime Shelf';
+  const link = document.querySelector('#switch-shelf');
+  link.href = location.pathname;
+  link.textContent = 'Manga shelf';
+  searchEl.placeholder = 'Search shows…';
+  document.querySelector('#order-mode option[value=mal]').remove();
+  document.querySelector('#order-mode option[value=count]').textContent = 'Number of DVDs';
+  for (const node of document.querySelectorAll('#sheet-hint span, #hint span, #stacks')) {
+    node.innerHTML = node.innerHTML.replace(/\bbook(s?)\b/g, 'DVD$1').replace(/ · <kbd>.*volume/, '');
+  }
+  const profile = document.querySelector('#profile');
+  profile.hidden = false;
+  if (sheetQuery.matches && !series.length) setSheet('open');
+  const status = profile.querySelector('small');
+  profile.onsubmit = async event => {
+    event.preventDefault();
+    const name = profile.querySelector('input').value.trim();
+    if (!name) return;
+    const source = profile.querySelector('select').value;
+    for (const field of profile.elements) field.disabled = true;
+    status.textContent = 'Loading shows and cover art…';
+    try {
+      const shows = await fetchShows(source, name);
+      if (!shows.length) {
+        status.textContent = 'No TV or web series found. Planned shows are skipped.';
+        return;
+      }
+      searchEl.value = '';
+      commit(shows);
+      overview(false);
+      status.textContent = `Loaded ${name} from ${source}. Loading another profile replaces these DVDs.`;
+      setSheet('peek');
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      for (const field of profile.elements) field.disabled = false;
+    }
+  };
+}
 
 const listImportEl = document.getElementById('list-import');
 const listNoteEl = document.getElementById('list-import-note');
