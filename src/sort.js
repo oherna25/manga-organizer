@@ -1,4 +1,4 @@
-export const ORDER_MODES = ['alpha', 'count', 'mal'];
+export const ORDER_MODES = ['alpha', 'count', 'mal', 'userRating', 'communityRating'];
 
 export function normalizeOrderMode(value) {
   return ORDER_MODES.includes(value) ? value : 'alpha';
@@ -10,11 +10,18 @@ export function isOrderableLayout(layoutMode) {
 
 const compareTitle = (a, b) => a.title.localeCompare(b.title, undefined, { sensitivity: 'base' });
 
+export function averageRating(items, field) {
+  const scores = items.map(item => item[field]).filter(score => Number.isFinite(score) && score > 0);
+  if (!scores.length) return null;
+  const sum = scores.reduce((total, score) => total + Math.round(score * 100), 0);
+  return Math.round(sum / scores.length) / 100;
+}
+
 export function sortSeries(list, mode, getMalScore = () => null) {
   const order = normalizeOrderMode(mode);
-  if (order === 'mal') {
+  if (['mal', 'userRating', 'communityRating'].includes(order)) {
     const decorated = list.map((item) => {
-      const raw = getMalScore(item);
+      const raw = order === 'mal' ? getMalScore(item) : averageRating(item.seasons, order);
       const score = typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
       return { item, score };
     });

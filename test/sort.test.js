@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { ORDER_MODES, normalizeOrderMode, isOrderableLayout, sortSeries } from '../src/sort.js';
 
 test('ORDER_MODES and normalizeOrderMode validate and fall back to alpha', () => {
-  assert.deepEqual(ORDER_MODES, ['alpha', 'count', 'mal']);
+  assert.deepEqual(ORDER_MODES, ['alpha', 'count', 'mal', 'userRating', 'communityRating']);
   assert.equal(normalizeOrderMode('alpha'), 'alpha');
   assert.equal(normalizeOrderMode('count'), 'count');
   assert.equal(normalizeOrderMode('mal'), 'mal');
@@ -77,4 +77,17 @@ test('sortSeries sorts by MAL rating descending, tie-breaks alphabetically, and 
     ['Berserk', 'Monster', 'Vagabond', 'Bad Score', 'No Rating A', 'No Rating B'],
   );
   assert.deepEqual(input, snapshot);
+});
+
+test('DVD sorts average rated seasons, leave unrated shows last and keep seasons in order', () => {
+  const shows = [
+    { title: 'A', seasons: [{ userRating: null, communityRating: 8 }] },
+    { title: 'B', seasons: [{ userRating: 8, communityRating: 7 }] },
+    { title: 'C', seasons: [{ userRating: 10 }, { userRating: 4 }, { userRating: null }] },
+    { title: 'D', seasons: [{ userRating: 9, communityRating: 7 }, {}] },
+  ];
+  const titles = mode => sortSeries(shows, mode).map(show => show.title);
+  assert.deepEqual(titles('userRating'), ['D', 'B', 'C', 'A']);
+  assert.deepEqual(titles('communityRating'), ['A', 'B', 'D', 'C']);
+  assert.deepEqual(shows[2].seasons.map(s => s.userRating), [10, 4, null]);
 });

@@ -25,3 +25,10 @@ test('split parts share a case and a missing season leaves a gap in the badges',
 test('movies and specials do not become seasons', () => {
   assert.deepEqual(groupShows([{ format: 'MOVIE' }, { format: 'SPECIAL' }, null]), []);
 });
+
+test('DVD ratings combine split parts once and ignore missing scores', () => {
+  const first = { ...season(1, 'Show'), userRating: 0, communityRating: 8.1 };
+  const second = { ...season(2, 'Show Part 2'), userRating: 9, communityRating: 8.2 };
+  const [show] = groupShows([first, first, second, season(3, 'Show Season 2')]);
+  assert.deepEqual(show.seasons.map(s => [s.userRating, s.communityRating]), [[9, 8.15], [null, null]]);
+});

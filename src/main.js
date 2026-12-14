@@ -5,7 +5,7 @@ import seed from './collection.json';
 import seedCovers from './covers.json';
 import seedMalRatings from './mal-ratings.json';
 import { fetchAniList, parseMalExport, mergeImport } from './list-import.js';
-import { normalizeOrderMode, isOrderableLayout, sortSeries } from './sort.js';
+import { normalizeOrderMode, isOrderableLayout, averageRating, sortSeries } from './sort.js';
 import { fetchMalRating } from './mal-ratings.js';
 import {
   IDENTITY_Q,
@@ -675,7 +675,7 @@ function refitFigures(oldShelves) {
 function computeLayout(list, mode = 'standard') {
   figuresAtFront = mode !== 'free';
   try {
-    const arranged = mode === 'standard' ? orderedSeries(list, 'standard') : list;
+    const arranged = mode === 'free' ? list : orderedSeries(list, mode);
     return layoutFor(arranged, mode);
   } finally {
     figuresAtFront = layoutMode !== 'free';
@@ -964,7 +964,7 @@ function malScoreOf(s) {
 }
 
 function orderedSeries(list = series, mode = layoutMode) {
-  return isOrderableLayout(mode) ? sortSeries(list, orderBy, malScoreOf) : list;
+  return anime || isOrderableLayout(mode) ? sortSeries(list, orderBy, malScoreOf) : list;
 }
 
 async function drainMalQueue() {
@@ -1128,13 +1128,52 @@ const seriesMaterials = new Map();
 
 const materialKey = slot => anime ? slot.key : slot.series.id;
 
+function drawRatings(entry) {
+  const back = entry.materials[1];
+  if (back.map) return;
+  const season = entry.cover;
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 720;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#141519';
+  ctx.fillRect(0, 0, 512, 720);
+  ctx.fillStyle = '#26262c';
+  ctx.fillRect(16, 16, 480, 688);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffbb74';
+  ctx.font = 'bold 28px Arial';
+  ctx.fillText('SEASON ' + season.number, 256, 82);
+  ctx.fillStyle = '#fffaf0';
+  ctx.font = 'bold 38px Arial';
+  ctx.fillText(season.match, 256, 144, 436);
+  function rating(label, score, y) {
+    ctx.fillStyle = '#49494f';
+    ctx.fillRect(54, y, 404, 2);
+    ctx.fillStyle = '#ffbb74';
+    ctx.font = 'bold 34px Arial';
+    ctx.fillText(label, 256, y + 72);
+    ctx.fillStyle = '#fffaf0';
+    ctx.font = 'bold 64px Arial';
+    ctx.fillText(Number.isFinite(score) ? score + ' / 10' : 'Unrated', 256, y + 164);
+  }
+  rating('Your rating', season.userRating, 196);
+  rating('Community rating', season.communityRating, 432);
+  back.map = new THREE.CanvasTexture(canvas);
+  back.map.colorSpace = THREE.SRGBColorSpace;
+  back.color.set(0xffffff);
+  back.needsUpdate = true;
+  entry.textures.push(back.map);
+}
+
 function materialsFor(slot) {
   const { series: s, look, vol } = slot;
   const id = materialKey(slot);
   const cover = anime ? s.seasons[vol - 1] : coverOf(s);
   const coverUrl = cover ? cover.cover : null;
   const cached = seriesMaterials.get(id);
-  if (cached && cached.title === s.title && cached.coverUrl === coverUrl) return cached.materials;
+  if (cached && cached.title === s.title && cached.coverUrl === coverUrl &&
+      (!anime || cached.cover === cover)) return cached.materials;
   if (cached) disposeMaterials(id);
 
   const color = (cover && cover.color) || cssColor(look);
@@ -1803,7 +1842,9 @@ function openInspect(slot) {
   inspectTargetQuat = null;
   inspectSpin.axis.set(0, 1, 0);
   inspectSpin.omega = 0;
-  useLargeCover(materialKey(slot));
+  const id = materialKey(slot);
+  if (anime) drawRatings(seriesMaterials.get(id));
+  useLargeCover(id);
   flyTo(new THREE.Vector3(slot.position.x, slot.position.y, INSPECT_Z), 3, 2.6, 5.5);
   if (groupId !== slot.series.id) groupId = null;
   select(slot.series.id, { reveal: true });
@@ -2396,7 +2437,7 @@ inspectRowEl.className = 'action-row';
 const inspectButtons = {
   front: makeBtn('Front', 'inspect-front'),
   spine: makeBtn('Spine', 'inspect-spine'),
-  back: makeBtn('Back', 'inspect-back'),
+  back: makeBtn(anime ? 'Back · Ratings' : 'Back', 'inspect-back'),
   top: makeBtn('Top', 'inspect-top'),
   reset: makeBtn('Reset', 'inspect-reset'),
   keep: makeBtn('Keep angle', 'keep-angle'),
@@ -2945,7 +2986,7 @@ function renderList() {
   }
 
   const query = searchEl.value.trim().toLowerCase();
-  const showMal = isOrderableLayout(layoutMode) && orderBy === 'mal';
+  const showScore = orderBy === 'userRating' || orderBy === 'communityRating' || (isOrderableLayout(layoutMode) && orderBy === 'mal');
   const shown = orderedSeries(series, layoutMode).filter(
     (s) => !query || `${s.title} ${s.author}`.toLowerCase().includes(query),
   );
@@ -2964,8 +3005,8 @@ function renderList() {
     }
     const text = el('div', 'text');
     const baseAuthor = anime ? s.count + (s.count === 1 ? ' season' : ' seasons') : s.author || '—';
-    const score = showMal ? malScoreOf(s) : null;
-    const authorLine = showMal
+    const score = showScore ? (anime ? averageRating(s.seasons, orderBy) : malScoreOf(s)) : null;
+    const authorLine = showScore
       ? `${baseAuthor} · ${score !== null ? `★ ${score.toFixed(2)}` : 'Unrated'}`
       : baseAuthor;
     text.append(el('div', 'title', s.title), el('div', 'author', authorLine));
@@ -3115,7 +3156,7 @@ function setOrderBy(nextMode) {
     snapshot();
     apply(series, seedFree('standard'));
     overview(false);
-  } else if (layoutMode === 'standard') {
+  } else if (anime || layoutMode === 'standard') {
     renderList();
     syncScene();
     overview(false);
@@ -3154,7 +3195,7 @@ function renderLayoutNote() {
   }
   freeTools.hidden = layoutMode !== 'free';
   togetherEl.hidden = layoutMode !== 'free';
-  orderByEl.hidden = !isOrderableLayout(layoutMode);
+  orderByEl.hidden = !anime && !isOrderableLayout(layoutMode);
   orderSelect.value = orderBy;
   stacksEl.hidden = layoutMode !== 'efficient';
   removeCaseEl.disabled = layout.cases < 2 || !emptyCases().length;
@@ -3401,7 +3442,10 @@ if (anime) {
   link.href = location.pathname;
   link.textContent = 'Manga shelf';
   searchEl.placeholder = 'Search shows…';
-  document.querySelector('#order-mode option[value=mal]').remove();
+  orderSelect.querySelector('[value=mal]').remove();
+  orderSelect.add(new Option('Your rating', 'userRating'));
+  orderSelect.add(new Option('Community rating', 'communityRating'));
+  orderSelect.value = orderBy;
   document.querySelector('#order-mode option[value=count]').textContent = 'Number of DVDs';
   for (const node of document.querySelectorAll('#sheet-hint span, #hint span, #stacks')) {
     node.innerHTML = node.innerHTML.replace(/\bbook(s?)\b/g, 'DVD$1').replace(/ · <kbd>.*volume/, '');
@@ -3410,6 +3454,9 @@ if (anime) {
   profile.hidden = false;
   if (sheetQuery.matches && !series.length) setSheet('open');
   const status = profile.querySelector('small');
+  if (series.some(show => show.seasons.some(season => !('userRating' in season)))) {
+    status.textContent = 'Reload your profile to add ratings. This replaces your current DVD shelf.';
+  }
   profile.onsubmit = async event => {
     event.preventDefault();
     const name = profile.querySelector('input').value.trim();
