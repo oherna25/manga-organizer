@@ -1,6 +1,16 @@
 import { fetchShows } from './anime.js';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import {
+  addStudioEnvironment,
+  createCaseWoodMaterial,
+  createContactShadowMaterial,
+  createFloorMaterial,
+  createPagesMaterial,
+  createWallMaterial,
+  styleRenderer,
+} from './scene-look.js';
 import seed from './collection.json';
 import seedCovers from './covers.json';
 import seedMalRatings from './mal-ratings.json';
@@ -838,14 +848,15 @@ function layoutFor(list, mode) {
 
 const canvas = document.getElementById('scene');
 const panel = document.getElementById('panel');
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+styleRenderer(renderer);
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x17130f);
-scene.fog = new THREE.Fog(0x17130f, 60, 140);
+const ROOM_COLOR = 0xd9d3c9;
+scene.background = new THREE.Color(ROOM_COLOR);
+scene.fog = new THREE.Fog(ROOM_COLOR, 60, 140);
+addStudioEnvironment(renderer, scene);
 
 const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 300);
 const controls = new OrbitControls(camera, canvas);
@@ -854,39 +865,50 @@ controls.maxPolarAngle = Math.PI / 2 - 0.02;
 controls.minDistance = 2;
 controls.maxDistance = 90;
 
-scene.add(new THREE.HemisphereLight(0xfff1dc, 0x3a2a1c, 1.1));
-const sun = new THREE.DirectionalLight(0xfff4e2, 2.2);
+scene.add(new THREE.HemisphereLight(0xfff7ea, 0xbba98f, 0.46));
+const sun = new THREE.DirectionalLight(0xfff1dc, 1.82);
+sun.position.set(10, 24, 18);
 sun.castShadow = true;
 sun.shadow.mapSize.set(4096, 4096);
-sun.shadow.bias = -0.0005;
-sun.shadow.normalBias = 0.02;
+sun.shadow.bias = -0.00035;
+sun.shadow.normalBias = 0.018;
+sun.shadow.radius = 2.5;
 scene.add(sun, sun.target);
-
-const floor = new THREE.Mesh(
-  new THREE.PlaneGeometry(400, 400),
-  new THREE.MeshStandardMaterial({ color: 0x8b6a4a, roughness: 0.85 }),
-);
-floor.rotation.x = -Math.PI / 2;
-floor.receiveShadow = true;
-const wall = new THREE.Mesh(
-  new THREE.PlaneGeometry(400, 80),
-  new THREE.MeshStandardMaterial({ color: 0xbfb8aa, roughness: 1 }),
-);
-wall.position.set(0, 40, -CASE_D / 2 - 0.05);
-wall.receiveShadow = true;
-scene.add(floor, wall);
+const fill = new THREE.DirectionalLight(0xd9e6ff, 0.26);
+fill.position.set(-18, 12, 24);
+scene.add(fill);
 
 const unitBox = new THREE.BoxGeometry(1, 1, 1);
-const woodMaterial = new THREE.MeshStandardMaterial({ color: 0x1b1b1d, roughness: 0.55 }); // black wood finish
-const pagesMaterial = new THREE.MeshStandardMaterial({ color: anime ? 0x141519 : 0xf2ead8, roughness: anime ? 0.32 : 0.95 });
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), createFloorMaterial(renderer));
+floor.rotation.x = -Math.PI / 2;
+floor.receiveShadow = true;
+const wall = new THREE.Mesh(new THREE.PlaneGeometry(400, 80), createWallMaterial(renderer));
+wall.position.set(0, 40, -CASE_D / 2 - 0.05);
+wall.receiveShadow = true;
+const baseboard = new THREE.Mesh(
+  unitBox,
+  new THREE.MeshStandardMaterial({ color: 0xe9e3d9, roughness: 0.58, envMapIntensity: 0.4 }),
+);
+baseboard.receiveShadow = true;
+baseboard.castShadow = true;
+const contactShadow = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), createContactShadowMaterial());
+contactShadow.rotation.x = -Math.PI / 2;
+contactShadow.renderOrder = 1;
+scene.add(floor, wall, baseboard, contactShadow);
+
+const woodMaterial = createCaseWoodMaterial(renderer);
+const pagesMaterial = createPagesMaterial(renderer, anime);
 
 const caseGroup = new THREE.Group();
 const bookGroup = new THREE.Group();
 scene.add(caseGroup, bookGroup);
 
+let boardGeometries = [];
 function addBoard(width, height, depth, x, y, z) {
-  const board = new THREE.Mesh(unitBox, woodMaterial);
-  board.scale.set(width, height, depth);
+  const radius = Math.min(0.032, width / 2, height / 2, depth / 2);
+  const geometry = new RoundedBoxGeometry(width, height, depth, 2, radius);
+  boardGeometries.push(geometry);
+  const board = new THREE.Mesh(geometry, woodMaterial);
   board.position.set(x, y, z);
   board.castShadow = true;
   board.receiveShadow = true;
@@ -901,8 +923,13 @@ function buildCases(cases) {
   if (stamp === caseStamp) return;
   caseStamp = stamp;
   caseGroup.clear();
+  for (const geometry of boardGeometries) geometry.dispose();
+  boardGeometries = [];
   movableBoards = [];
-  wall.position.z = -CASE_D / 2 - 0.05;
+  const wallZ = -CASE_D / 2 - 0.05;
+  wall.position.z = wallZ;
+  baseboard.scale.set(400, 0.58, 0.14);
+  baseboard.position.set(0, 0.29, wallZ + 0.07);
   for (let i = 0; i < cases; i++) {
     const x = caseX(i, cases);
     addBoard(CASE_W, CASE_H, 0.04, x, CASE_H / 2, -CASE_D / 2 + 0.02); // thin back panel
@@ -917,8 +944,11 @@ function buildCases(cases) {
       }
     }
   }
+  const rowWidth = cases * CASE_W;
+  contactShadow.scale.set(rowWidth + 3.2, 3.2, 1);
+  contactShadow.position.set(0, 0.015, CASE_D / 2 + 1.42);
   // Keep the whole row of bookcases inside the shadow map.
-  const half = (cases * CASE_W) / 2 + 2;
+  const half = rowWidth / 2 + 2;
   sun.position.set(half * 0.3, CASE_H + 14, 16);
   sun.target.position.set(0, CASE_H / 2, 0);
   const reach = CASE_H / 2 + 7;
@@ -1087,36 +1117,58 @@ function imageTexture(img) {
 // colour, a crop of the cover art at the top, and the title.
 function drawSpine(canvas, s, color, img) {
   const ctx = canvas.getContext('2d');
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  const scale = canvas.width / 64;
+  const H = canvas.height / scale;
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
   ctx.fillStyle = color;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillRect(0, 0, 64, H);
   const { r, g, b } = new THREE.Color(color);
-  const ink = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.25 ? 'rgba(20,14,10,0.92)' : 'rgba(255,250,240,0.95)';
-  let textTop = 44;
+  const bright = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.25;
+  const ink = bright ? 'rgba(22,17,13,0.94)' : 'rgba(255,250,242,0.96)';
+
+  const roundness = ctx.createLinearGradient(0, 0, 64, 0);
+  roundness.addColorStop(0, 'rgba(0,0,0,0.32)');
+  roundness.addColorStop(0.13, 'rgba(255,255,255,0.2)');
+  roundness.addColorStop(0.32, 'rgba(255,255,255,0.05)');
+  roundness.addColorStop(0.72, 'rgba(0,0,0,0.03)');
+  roundness.addColorStop(1, 'rgba(0,0,0,0.3)');
+  ctx.fillStyle = roundness;
+  ctx.fillRect(0, 0, 64, H);
+
+  let textTop = 42;
   if (img) {
-    const art = 104;
+    const art = 108;
     const sh = img.height * 0.5;
-    const sw = Math.min(img.width, sh * (canvas.width / art) * 0.76); // spine pixels are not square
-    ctx.drawImage(img, (img.width - sw) / 2, img.height * 0.1, sw, sh, 0, 0, canvas.width, art);
-    textTop = art + 16;
+    const sw = Math.min(img.width, sh * (64 / art) * 0.76); // spine pixels are not square
+    ctx.drawImage(img, (img.width - sw) / 2, img.height * 0.1, sw, sh, 0, 0, 64, art);
+    const shade = ctx.createLinearGradient(0, 0, 0, art);
+    shade.addColorStop(0, 'rgba(255,255,255,0.08)');
+    shade.addColorStop(0.7, 'rgba(0,0,0,0)');
+    shade.addColorStop(1, 'rgba(0,0,0,0.22)');
+    ctx.fillStyle = shade;
+    ctx.fillRect(0, 0, 64, art);
+    textTop = art + 14;
   }
   ctx.fillStyle = ink;
-  if (!img) ctx.fillRect(0, 22, canvas.width, 5);
-  ctx.fillRect(0, canvas.height - 27, canvas.width, 5);
+  if (!img) {
+    ctx.fillRect(0, 22, 64, 5);
+    ctx.fillRect(0, 32, 40, 2);
+  }
+  ctx.fillRect(0, H - 25, 64, 4);
   if (anime) {
     ctx.fillStyle = '#121318';
-    ctx.fillRect(0, 0, canvas.width, 7);
-    ctx.fillRect(0, canvas.height - 36, canvas.width, 36);
+    ctx.fillRect(0, 0, 64, 7);
+    ctx.fillRect(0, H - 36, 64, 36);
     ctx.fillStyle = '#fff';
     ctx.font = 'italic 900 22px Arial';
-    ctx.fillText('DVD', 8, canvas.height - 10);
+    ctx.fillText('DVD', 8, H - 10);
     ctx.fillStyle = ink;
   }
-  ctx.translate(canvas.width / 2, textTop);
+  ctx.translate(32, textTop);
   ctx.rotate(Math.PI / 2);
   ctx.textBaseline = 'middle';
-  const room = canvas.height - textTop - 100; // leave the foot of the spine for the volume badge
-  let size = 34;
+  const room = H - textTop - 98; // leave the foot of the spine for the volume badge
+  let size = 32;
   do {
     ctx.font = `700 ${size}px -apple-system, "Helvetica Neue", Arial, sans-serif`;
     size -= 2;
@@ -1178,16 +1230,22 @@ function materialsFor(slot) {
 
   const color = (cover && cover.color) || cssColor(look);
   const canvas = document.createElement('canvas');
-  canvas.width = 64;
-  canvas.height = 512;
+  canvas.width = 128;
+  canvas.height = 1024;
   drawSpine(canvas, s, color, null);
   const spineTexture = new THREE.CanvasTexture(canvas);
   spineTexture.colorSpace = THREE.SRGBColorSpace;
   spineTexture.anisotropy = renderer.capabilities.getMaxAnisotropy();
 
-  const front = new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.6 });
-  const back = new THREE.MeshStandardMaterial({ color: new THREE.Color(color), roughness: 0.6 });
-  const spine = new THREE.MeshStandardMaterial({ map: spineTexture, roughness: 0.6 });
+  const front = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(color), roughness: 0.4, metalness: 0, envMapIntensity: 0.72,
+  });
+  const back = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(color), roughness: 0.44, metalness: 0, envMapIntensity: 0.65,
+  });
+  const spine = new THREE.MeshStandardMaterial({
+    map: spineTexture, roughness: 0.42, metalness: 0, envMapIntensity: 0.7,
+  });
   // BoxGeometry face order: +x (front cover), -x (back cover), +y, -y, +z (spine, faces the room), -z
   const materials = [front, back, pagesMaterial, pagesMaterial, spine, pagesMaterial];
   const entry = { title: s.title, coverUrl, cover, materials, textures: [spineTexture], large: false };
@@ -1249,18 +1307,23 @@ function badgeMaterial(vol) {
   let material = badgeMaterials.get(vol);
   if (!material) {
     const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 96;
+    canvas.width = canvas.height = 256;
     const ctx = canvas.getContext('2d');
-    ctx.fillStyle = 'rgba(16,12,10,0.92)';
+    ctx.fillStyle = 'rgba(15,17,22,0.84)';
     ctx.beginPath();
-    ctx.roundRect(4, 4, 88, 88, 20);
+    ctx.roundRect(18, 18, 220, 220, 64);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.roundRect(18, 18, 220, 220, 64);
+    ctx.stroke();
     ctx.fillStyle = '#fffaf0';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const text = anime ? `S${vol}` : String(vol);
-    ctx.font = `700 ${text.length > 2 ? 40 : text.length > 1 ? 54 : 64}px -apple-system, "Helvetica Neue", Arial, sans-serif`;
-    ctx.fillText(text, 48, 51);
+    ctx.font = `700 ${text.length > 2 ? 108 : text.length > 1 ? 140 : 166}px -apple-system, "Helvetica Neue", Arial, sans-serif`;
+    ctx.fillText(text, 128, 136);
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
