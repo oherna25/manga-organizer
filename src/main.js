@@ -53,6 +53,10 @@ import {
   ringAngleFromPointer,
   trackballDelta,
 } from './rotate-gizmo.js';
+import { inject } from '@vercel/analytics';
+
+// Initialize Vercel Web Analytics
+inject();
 
 // ---------------------------------------------------------------------------
 // Collection state (persisted in localStorage, seeded from the spreadsheet)
